@@ -8,7 +8,7 @@ The expected dataset layout is:
       pdfs/
         *.pdf
 
-Each qa.jsonl row must contain at least question, answer, and pdf_path.
+Each qa.jsonl row must contain at least question, answer, doc_id, and pdf_path.
 """
 
 import argparse
@@ -18,7 +18,6 @@ import logging
 import logging.config
 import os
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -89,18 +88,28 @@ def safe_doc_key(pdf_path: str) -> str:
     return Path(pdf_path).stem
 
 
-def load_qa_by_pdf(qa_file: Path) -> dict[str, list[dict]]:
-    grouped: dict[str, list[dict]] = defaultdict(list)
+def load_qa_by_doc_id(qa_file: Path) -> dict[str, dict]:
+    grouped: dict[str, dict] = {}
     with qa_file.open("r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             item = json.loads(line)
+            doc_id = item.get("doc_id")
             pdf_path = item.get("pdf_path")
+            if not doc_id:
+                raise ValueError(f"Missing doc_id at {qa_file}:{line_no}")
             if not pdf_path:
                 raise ValueError(f"Missing pdf_path at {qa_file}:{line_no}")
-            grouped[pdf_path].append(item)
+            if doc_id not in grouped:
+                grouped[doc_id] = {"pdf_path": pdf_path, "items": []}
+            elif grouped[doc_id]["pdf_path"] != pdf_path:
+                raise ValueError(
+                    f"Conflicting pdf_path for doc_id={doc_id}: "
+                    f"{grouped[doc_id]['pdf_path']} vs {pdf_path}"
+                )
+            grouped[doc_id]["items"].append(item)
     return dict(grouped)
 
 
@@ -194,11 +203,8 @@ def build_model_functions(api_key: str, base_url: str, embedding_api_key: str, e
         func=partial(
             openai_embed.func,
             model=EMBEDDING_MODEL,
-            api_key=os.getenv("EMBEDDING_BINDING_API_KEY", "ollama"),
-            base_url=os.getenv(
-                "EMBEDDING_BINDING_HOST",
-                "http://127.0.0.1:11444/v1",
-            ),
+            api_key=embedding_api_key,
+            base_url=embedding_base_url,
         ),
     )
 
@@ -225,24 +231,21 @@ async def build_rag(
         api_key, base_url, embedding_api_key, embedding_base_url
     )
 
-    light_rag_kwargs = {
-        "working_dir": str(working_dir),
-        "llm_model_func": llm_model_func,
-        "embedding_func": embedding_func,
-        "enable_llm_cache": False,
-    }
-    if os.getenv("ENABLE_RERANK", "False").lower() == "true":
-        from functools import partial
-        from lightrag.rerank import cohere_rerank
+    from lightrag.rerank import cohere_rerank
 
-        light_rag_kwargs["rerank_model_func"] = partial(
-            cohere_rerank,
-            model=os.getenv("RERANK_MODEL"),
-            api_key=os.getenv("RERANK_BINDING_API_KEY"),
-            base_url=os.getenv("RERANK_BINDING_HOST"),
-        )
-
-    lightrag = LightRAG(**light_rag_kwargs)
+    rerank_model_func = partial(
+        cohere_rerank,
+        model=os.getenv("RERANK_MODEL"),
+        api_key=os.getenv("RERANK_BINDING_API_KEY"),
+        base_url=os.getenv("RERANK_BINDING_HOST"),
+    )
+    lightrag = LightRAG(
+        working_dir=str(working_dir),
+        llm_model_func=llm_model_func,
+        embedding_func=embedding_func,
+        enable_llm_cache=False,
+        rerank_model_func=rerank_model_func,
+    )
     await lightrag.initialize_storages()
 
     return RAGAnything(
@@ -261,18 +264,22 @@ async def run(args: argparse.Namespace) -> None:
     output_file = Path(args.output).resolve()
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    qa_by_pdf = load_qa_by_pdf(qa_file)
+    qa_by_doc_id = load_qa_by_doc_id(qa_file)
     completed_question_ids = load_completed_question_ids(output_file)
 
-    pdf_items = sorted(qa_by_pdf.items())
+    doc_items = sorted(qa_by_doc_id.items())
     if args.max_docs:
-        pdf_items = pdf_items[: args.max_docs]
+        doc_items = doc_items[: args.max_docs]
 
-    logger.info(f"Loaded {sum(len(v) for v in qa_by_pdf.values())} QA items")
-    logger.info(f"Loaded {len(qa_by_pdf)} PDF groups from {qa_file}")
+    logger.info(
+        f"Loaded {sum(len(v['items']) for v in qa_by_doc_id.values())} QA items"
+    )
+    logger.info(f"Loaded {len(qa_by_doc_id)} doc_id groups from {qa_file}")
     logger.info(f"Resuming with {len(completed_question_ids)} completed questions")
 
-    for doc_index, (relative_pdf_path, qa_items) in enumerate(pdf_items, 1):
+    for doc_index, (doc_id, doc_group) in enumerate(doc_items, 1):
+        relative_pdf_path = doc_group["pdf_path"]
+        qa_items = doc_group["items"]
         pdf_file = data_dir / relative_pdf_path
         if not pdf_file.exists():
             logger.warning(f"PDF does not exist, skipped: {pdf_file}")
@@ -287,7 +294,7 @@ async def run(args: argparse.Namespace) -> None:
             continue
 
         logger.info(
-            f"\n[{doc_index}/{len(pdf_items)}] Querying {relative_pdf_path} "
+            f"\n[{doc_index}/{len(doc_items)}] Querying {doc_id} ({relative_pdf_path}) "
             f"with {len(qa_items)} questions"
         )
 

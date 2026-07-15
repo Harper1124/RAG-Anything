@@ -24,14 +24,28 @@ sys.path.append(str(Path(__file__).parent.parent))
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
 from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
 from raganything import RAGAnything, RAGAnythingConfig
+from functools import partial
 
 from dotenv import load_dotenv
 
-load_dotenv(dotenv_path=".env", override=False)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = PROJECT_ROOT / ".env"
+
+if not ENV_PATH.exists():
+    raise FileNotFoundError(f".env file not found: {ENV_PATH}")
+
+load_dotenv(dotenv_path=ENV_PATH, override=True)
 llm_model = os.getenv("LLM_MODEL", "qwen2.5:7b")
 vision_model = os.getenv("VISION_MODEL", "qwen2.5vl:7b")
 embedding_model = os.getenv("EMBEDDING_MODEL", "bge-m3")
 embedding_dim = int(os.getenv("EMBEDDING_DIM", "1024"))
+
+# print(f"[CONFIG] ENV_PATH={ENV_PATH}")
+# print(f"[CONFIG] LLM_MODEL={llm_model}")
+# print(f"[CONFIG] VISION_MODEL={vision_model}")
+# print(f"[CONFIG] EMBEDDING_MODEL={embedding_model}")
+# print(f"[CONFIG] EMBEDDING_DIM={embedding_dim}")
+# print(f"[CONFIG] EMBEDDING_HOST={os.getenv('EMBEDDING_BINDING_HOST')}")
 
 
 def configure_logging():
@@ -193,11 +207,14 @@ async def process_with_rag(
         embedding_func = EmbeddingFunc(
             embedding_dim=embedding_dim,
             max_token_size=8192,
-            func=lambda texts: openai_embed(
-                texts,
+            func=partial(
+                openai_embed.func,
                 model=embedding_model,
-                api_key=api_key,
-                base_url=base_url,
+                api_key=os.getenv("EMBEDDING_BINDING_API_KEY", "ollama"),
+                base_url=os.getenv(
+                    "EMBEDDING_BINDING_HOST",
+                    "http://127.0.0.1:11444/v1",
+                ),
             ),
         )
 

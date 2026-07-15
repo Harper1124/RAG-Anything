@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from lightrag import LightRAG
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
 from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
+from functools import partial
 
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -190,11 +191,14 @@ def build_model_functions(api_key: str, base_url: str, embedding_api_key: str, e
     embedding_func = EmbeddingFunc(
         embedding_dim=EMBEDDING_DIM,
         max_token_size=8192,
-        func=lambda texts: openai_embed(
-            texts,
+        func=partial(
+            openai_embed.func,
             model=EMBEDDING_MODEL,
-            api_key=embedding_api_key,
-            base_url=embedding_base_url,
+            api_key=os.getenv("EMBEDDING_BINDING_API_KEY", "ollama"),
+            base_url=os.getenv(
+                "EMBEDDING_BINDING_HOST",
+                "http://127.0.0.1:11444/v1",
+            ),
         ),
     )
 

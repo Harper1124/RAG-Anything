@@ -25,6 +25,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
 from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
 from raganything import RAGAnything, RAGAnythingConfig
+from functools import partial
 
 from dotenv import load_dotenv
 
@@ -191,11 +192,14 @@ async def process_with_rag(
         embedding_func = EmbeddingFunc(
             embedding_dim=embedding_dim,
             max_token_size=8192,
-            func=lambda texts: openai_embed(
-                texts,
+            func=partial(
+                openai_embed.func,
                 model=embedding_model,
-                api_key=api_key,
-                base_url=base_url,
+                api_key=os.getenv("EMBEDDING_BINDING_API_KEY", "ollama"),
+                base_url=os.getenv(
+                    "EMBEDDING_BINDING_HOST",
+                    "http://127.0.0.1:11444/v1",
+                ),
             ),
         )
         from functools import partial

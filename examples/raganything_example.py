@@ -117,8 +117,10 @@ async def process_with_rag(
         )
 
         # Define LLM model function
-        llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
-        vision_model = os.getenv("VISION_MODEL", "gpt-4o")
+        # llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        # vision_model = os.getenv("VISION_MODEL", "gpt-4o")
+        llm_model = os.getenv("LLM_MODEL", "qwen2.5:7b")
+        vision_model = os.getenv("VISION_MODEL", "qwen2.5vl:7b")
 
         def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
             return openai_complete_if_cache(

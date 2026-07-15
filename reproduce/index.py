@@ -28,6 +28,10 @@ from raganything import RAGAnything, RAGAnythingConfig
 from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=".env", override=False)
+llm_model = os.getenv("LLM_MODEL", "qwen2.5:7b")
+vision_model = os.getenv("VISION_MODEL", "qwen2.5vl:7b")
+embedding_model = os.getenv("EMBEDDING_MODEL", "bge-m3")
+embedding_dim = int(os.getenv("EMBEDDING_DIM", "1024"))
 
 
 def configure_logging():
@@ -118,7 +122,8 @@ async def process_with_rag(
         # Define LLM model function
         def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
             return openai_complete_if_cache(
-                "gpt-4o-mini",
+                # "gpt-4o-mini",
+                llm_model,
                 prompt,
                 system_prompt=system_prompt,
                 history_messages=history_messages,
@@ -139,7 +144,8 @@ async def process_with_rag(
             # If messages format is provided (for multimodal VLM enhanced query), use it directly
             if messages:
                 return openai_complete_if_cache(
-                    "gpt-4o-mini",
+                    # "gpt-4o-mini",
+                    vision_model,
                     "",
                     system_prompt=None,
                     history_messages=[],
@@ -151,7 +157,8 @@ async def process_with_rag(
             # Traditional single image format
             elif image_data:
                 return openai_complete_if_cache(
-                    "gpt-4o-mini",
+                    # "gpt-4o-mini",
+                    vision_model,
                     "",
                     system_prompt=None,
                     history_messages=[],
@@ -184,11 +191,13 @@ async def process_with_rag(
 
         # Define embedding function
         embedding_func = EmbeddingFunc(
-            embedding_dim=3072,
+            # embedding_dim=3072,
+            embedding_dim=embedding_dim,
             max_token_size=8192,
             func=lambda texts: openai_embed(
                 texts,
-                model="text-embedding-3-large",
+                # model="text-embedding-3-large",
+                model=embedding_model,
                 api_key=api_key,
                 base_url=base_url,
             ),

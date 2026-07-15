@@ -21,6 +21,29 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path=".env", override=False)
 
 
+def load_json_or_jsonl(file_path: str) -> List[Dict[str, Any]]:
+    """Load either a JSON array file or a JSONL file."""
+    path = Path(file_path)
+    if path.suffix.lower() == ".jsonl":
+        items = []
+        with path.open("r", encoding="utf-8") as f:
+            for line_no, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    items.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSONL at {file_path}:{line_no}: {exc}")
+        return items
+
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError(f"Expected a JSON array or JSONL records: {file_path}")
+    return data
+
+
 class LLMAnswerEvaluator:
     def __init__(self, config):
         self.config = config
@@ -323,7 +346,7 @@ Respond with a JSON object:
                 try:
                     response = await asyncio.wait_for(
                         openai_complete_if_cache(
-                            model="gpt-4o-mini",
+                            model=self.config.evaluation_model,
                             prompt=prompt,
                             system_prompt="You are an expert evaluator. Provide accurate and fair evaluations based on the given criteria.",
                             api_key=self.config.api_key,
@@ -470,8 +493,7 @@ Respond with a JSON object:
         self.logger.info(f"Starting evaluation for RAG results file: {results_file}")
 
         # Load RAG evaluation results.
-        with open(results_file, "r", encoding="utf-8") as f:
-            rag_results = json.load(f)
+        rag_results = load_json_or_jsonl(results_file)
 
         if max_evaluations:
             rag_results = rag_results[:max_evaluations]
@@ -506,8 +528,7 @@ Respond with a JSON object:
         for results_file in results_files:
             self.logger.info(f"Loading results file: {results_file}")
 
-            with open(results_file, "r", encoding="utf-8") as f:
-                results = json.load(f)
+            results = load_json_or_jsonl(results_file)
 
             # Detect and tag the file type.
             if results and "vlm_result" in results[0]:
@@ -1099,7 +1120,7 @@ Respond with a JSON object:
 - Average time per evaluation: {total_time/total_evaluations:.2f} seconds
 
 ## Evaluation Configuration
-- Evaluation model: gpt-4o-mini
+- Evaluation model: {self.config.evaluation_model}
 - Evaluation temperature: 0.1
 - Max tokens: 1000
 """
@@ -1596,8 +1617,7 @@ Accuracy performance by document:
                 f"\n[{file_idx}/{len(qa_files)}] Processing QA file: {qa_file}"
             )
             try:
-                with open(qa_file, "r", encoding="utf-8") as f:
-                    qa_items = json.load(f)
+                qa_items = load_json_or_jsonl(qa_file)
             except Exception as e:
                 self.logger.warning(f"Failed to load QA file: {qa_file}, error: {e}")
                 continue
@@ -1614,7 +1634,7 @@ Accuracy performance by document:
 
             total_items += len(qa_items)
 
-            # Infer doc_id from a PDF in the same directory, or fall back to the directory name.
+            # Infer doc_id from each item when available, otherwise from a PDF in the same directory.
             qa_dir = os.path.dirname(qa_file)
             try:
                 dir_entries = os.listdir(qa_dir)
@@ -1625,7 +1645,9 @@ Accuracy performance by document:
 
             for i, item in enumerate(qa_items, 1):
                 question = str(item.get("question", "")).strip()
-                expected_answer = str(item.get("correct_answer", "")).strip()
+                expected_answer = str(
+                    item.get("correct_answer", item.get("expected_answer", ""))
+                ).strip()
                 generated_answer = str(item.get("answer", "")).strip()
 
                 if not question:
@@ -1634,7 +1656,9 @@ Accuracy performance by document:
                     continue
 
                 method = "qa"
-                doc_id = doc_id_base
+                doc_id = str(
+                    item.get("doc_id") or item.get("pdf_path") or doc_id_base
+                )
 
                 # Check whether this evaluation already exists.
                 if self.is_evaluation_completed(doc_id, question, method):
@@ -1646,14 +1670,15 @@ Accuracy performance by document:
                     question=question,
                     expected_answer=expected_answer,
                     generated_answer=generated_answer,
-                    evidence_pages="",
-                    evidence_sources="",
+                    evidence_pages=item.get("evidence_pages", ""),
+                    evidence_sources=item.get("evidence_sources", ""),
                     doc_id=doc_id,
                     evaluation_type=evaluation_type,
                 )
 
                 eval_result["method"] = method
                 eval_result["source_file"] = qa_file
+                eval_result["question_id"] = item.get("question_id", "")
 
                 # Update the index for deduplication.
                 key = (doc_id, question, method)
@@ -1685,7 +1710,7 @@ Accuracy performance by document:
         evaluation_type: str = "comprehensive",
         max_evaluations: Optional[int] = None,
     ) -> None:
-        """Scan and evaluate all `qa_results_naive_mm*.json` files in a directory."""
+        """Scan and evaluate QA result files in a directory."""
         self.logger.info(f"Starting QA directory scan: {qa_data_dir}")
         base_path = Path(qa_data_dir)
         if not base_path.exists():
@@ -1694,7 +1719,13 @@ Accuracy performance by document:
 
         qa_files: List[str] = []
         # Support `qa_results_naive_mm.json` as well.
-        patterns = ["**/qa_results_naive_mm.json", "**/qa_results_naive_mm*.json"]
+        patterns = [
+            "**/qa_results_naive_mm.json",
+            "**/qa_results_naive_mm*.json",
+            "**/qa_results_mix_mm.json",
+            "**/qa_results_mix_mm*.json",
+            "**/qa_results*.jsonl",
+        ]
         for pattern in patterns:
             for p in base_path.glob(pattern):
                 if p.is_file():
@@ -1729,8 +1760,10 @@ class EvaluationConfig:
         self.api_key = args.api_key
         self.base_url = args.base_url
         self.evaluation_type = args.evaluation_type
+        self.evaluation_model = args.evaluation_model
         self.max_evaluations = args.max_evaluations
         self.qa_data_dir = getattr(args, "qa_data_dir", None)
+        self.qa_results_file = getattr(args, "qa_results_file", None)
         self.request_timeout = 15
         self.max_retries = 3
 
@@ -1752,6 +1785,10 @@ def main():
         "-rf",
         nargs="+",
         help="Paths to multiple result files (supports mixed RAG and VLM JSON files)",
+    )
+    group.add_argument(
+        "--qa-results-file",
+        help="Path to a QA results file with question/answer/correct_answer fields (JSON or JSONL)",
     )
     parser.add_argument(
         "--qa-data-dir",
@@ -1775,6 +1812,11 @@ def main():
         "--base-url",
         default=os.getenv("LLM_BINDING_HOST"),
         help="Base API URL (optional)",
+    )
+    parser.add_argument(
+        "--evaluation-model",
+        default=os.getenv("EVALUATION_MODEL", os.getenv("LLM_MODEL", "gpt-4o-mini")),
+        help="Model used as the LLM judge (defaults to EVALUATION_MODEL or LLM_MODEL)",
     )
     parser.add_argument(
         "--evaluation-type",
@@ -1825,11 +1867,14 @@ def main():
             print(f"RAG/VLM results file: {config.rag_results_files[0]}")
         else:
             print(f"RAG/VLM results files: {config.rag_results_files}")
+    elif config.qa_results_file:
+        print(f"QA results file: {config.qa_results_file}")
     else:
         print(f"QA directory: {config.qa_data_dir}")
 
     print(f"Output directory: {config.output_dir}")
     print(f"Evaluation type: {config.evaluation_type}")
+    print(f"Evaluation model: {config.evaluation_model}")
     if config.max_evaluations:
         print(f"Maximum evaluations: {config.max_evaluations}")
     print("=" * 50)
@@ -1856,6 +1901,14 @@ def main():
                         config.max_evaluations,
                     )
                 )
+        elif config.qa_results_file:
+            asyncio.run(
+                evaluator.evaluate_qa_files(
+                    [config.qa_results_file],
+                    config.evaluation_type,
+                    config.max_evaluations,
+                )
+            )
         else:
             # Evaluate QA files discovered by directory scan.
             asyncio.run(

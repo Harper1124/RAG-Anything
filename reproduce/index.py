@@ -191,12 +191,10 @@ async def process_with_rag(
 
         # Define embedding function
         embedding_func = EmbeddingFunc(
-            # embedding_dim=3072,
             embedding_dim=embedding_dim,
             max_token_size=8192,
             func=lambda texts: openai_embed(
                 texts,
-                # model="text-embedding-3-large",
                 model=embedding_model,
                 api_key=api_key,
                 base_url=base_url,

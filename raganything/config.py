@@ -13,12 +13,12 @@ from lightrag.utils import get_env_value
 class RAGAnythingConfig:
     """Configuration class for RAGAnything with environment variable support"""
 
-    # Directory Configuration
+    # 目录配置
     # ---
     working_dir: str = field(default=get_env_value("WORKING_DIR", "./rag_storage", str))
     """Directory where RAG storage and cache files are stored."""
 
-    # Parser Configuration
+    # 解析器配置
     # ---
     parse_method: str = field(default=get_env_value("PARSE_METHOD", "auto", str))
     """Default parsing method for document parsing: 'auto', 'ocr', or 'txt'."""
@@ -34,7 +34,7 @@ class RAGAnythingConfig:
     )
     """Whether to display content statistics during parsing."""
 
-    # Multimodal Processing Configuration
+    # 多模态处理配置
     # ---
     enable_image_processing: bool = field(
         default=get_env_value("ENABLE_IMAGE_PROCESSING", True, bool)
@@ -51,7 +51,7 @@ class RAGAnythingConfig:
     )
     """Enable equation content processing."""
 
-    # Batch Processing Configuration
+    # 批处理配置
     # ---
     max_concurrent_files: int = field(
         default=get_env_value("MAX_CONCURRENT_FILES", 1, int)
@@ -75,7 +75,7 @@ class RAGAnythingConfig:
     )
     """Whether to recursively process subfolders in batch mode."""
 
-    # Context Extraction Configuration
+    # 上下文提取配置
     # ---
     context_window: int = field(default=get_env_value("CONTEXT_WINDOW", 1, int))
     """Number of pages/chunks to include before and after current item for context."""
@@ -109,14 +109,14 @@ class RAGAnythingConfig:
     content_format: str = field(default=get_env_value("CONTENT_FORMAT", "minerU", str))
     """Default content format for context extraction when processing documents."""
 
-    # Path Handling Configuration
+    # 路径处理配置
     # ---
     use_full_path: bool = field(default=get_env_value("USE_FULL_PATH", False, bool))
     """Whether to use full file path (True) or just basename (False) for file references in LightRAG."""
 
     def __post_init__(self):
         """Post-initialization setup for backward compatibility"""
-        # Support legacy environment variable names for backward compatibility
+        # 兼容旧版环境变量名，保持向后兼容。
         legacy_parse_method = get_env_value("MINERU_PARSE_METHOD", None, str)
         if legacy_parse_method and not get_env_value("PARSE_METHOD", None, str):
             self.parse_method = legacy_parse_method

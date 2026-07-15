@@ -4,6 +4,9 @@ Query functionality for RAGAnything
 Contains all query-related methods for both text and multimodal queries
 """
 
+# 中文导读：这个模块负责把用户问题转换成 LightRAG 查询；当问题携带图片、
+# 表格、公式等内容时，会先生成文字描述或 VLM 消息，再进入检索/回答流程。
+
 import json
 import hashlib
 import re
@@ -38,27 +41,27 @@ class QueryMixin:
         Returns:
             str: Cache key hash
         """
-        # Create a normalized representation of the query parameters
+        # 将查询文本、模式和关键参数标准化后生成缓存 key，避免同义对象顺序影响命中。
         cache_data = {
             "query": query.strip(),
             "mode": mode,
         }
 
-        # Normalize multimodal content for stable caching
+        # 多模态内容可能含本地路径或大段表格文本；缓存签名只保留稳定、轻量的信息。
         normalized_content = []
         if multimodal_content:
             for item in multimodal_content:
                 if isinstance(item, dict):
                     normalized_item = {}
                     for key, value in item.items():
-                        # For file paths, use basename to make cache more portable
+                        # 路径只取文件名，避免同一内容在不同机器/目录下缓存完全失效。
                         if key in [
                             "img_path",
                             "image_path",
                             "file_path",
                         ] and isinstance(value, str):
                             normalized_item[key] = Path(value).name
-                        # For large content, create a hash instead of storing directly
+                        # 大表格正文用 hash 代替原文，缓存 key 足够区分且不会过长。
                         elif (
                             key in ["table_data", "table_body"]
                             and isinstance(value, str)
@@ -75,7 +78,7 @@ class QueryMixin:
 
         cache_data["multimodal_content"] = normalized_content
 
-        # Add relevant kwargs to cache data
+        # 将会影响查询结果的 kwargs 写入缓存签名。
         relevant_kwargs = {
             k: v
             for k, v in kwargs.items()
@@ -93,7 +96,7 @@ class QueryMixin:
         }
         cache_data.update(relevant_kwargs)
 
-        # Generate hash from the cache data
+        # 根据缓存数据生成哈希。
         cache_str = json.dumps(cache_data, sort_keys=True, ensure_ascii=False)
         cache_hash = hashlib.md5(cache_str.encode()).hexdigest()
 
@@ -122,17 +125,17 @@ class QueryMixin:
                 "No LightRAG instance available. Please process documents first or provide a pre-initialized LightRAG instance."
             )
 
-        # Check if VLM enhanced query should be used
+        # 参数 vlm_enhanced 未显式指定时，根据是否配置 vision_model_func 自动启用。
         vlm_enhanced = kwargs.pop("vlm_enhanced", None)
 
-        # Auto-determine VLM enhanced based on availability
+        # 根据视觉模型是否可用自动决定是否启用 VLM 增强。
         if vlm_enhanced is None:
             vlm_enhanced = (
                 hasattr(self, "vision_model_func")
                 and self.vision_model_func is not None
             )
 
-        # Use VLM enhanced query if enabled and available
+        # 启用 VLM 增强查询时，会把检索上下文中的图片转成模型可读的多模态消息。
         if (
             vlm_enhanced
             and hasattr(self, "vision_model_func")
@@ -158,14 +161,14 @@ class QueryMixin:
                 mode=mode,
             )
 
-        # Create query parameters
+        # 对象 QueryParam 会把 mode/top_k/stream 等参数交给 LightRAG 的查询层。
         query_param = QueryParam(mode=mode, **kwargs)
 
         self.logger.info(f"Executing text query: {query[:100]}...")
         self.logger.info(f"Query mode: {mode}")
 
         try:
-            # Call LightRAG's query method
+            # 调用 LightRAG 的查询方法。
             result = await self.lightrag.aquery(
                 query, param=query_param, system_prompt=system_prompt
             )
@@ -216,10 +219,10 @@ class QueryMixin:
             str: Query result
 
         Examples:
-            # Pure text query
+            # 纯文本查询
             result = await rag.query_with_multimodal("What is machine learning?")
 
-            # Image query
+            # 图片查询
             result = await rag.query_with_multimodal(
                 "Analyze the content in this image",
                 multimodal_content=[{
@@ -228,7 +231,7 @@ class QueryMixin:
                 }]
             )
 
-            # Table query
+            # 表格查询
             result = await rag.query_with_multimodal(
                 "Analyze the data trends in this table",
                 multimodal_content=[{
@@ -237,7 +240,7 @@ class QueryMixin:
                 }]
             )
         """
-        # Ensure LightRAG is initialized
+        # 多模态查询也需要 LightRAG 存储可用，因为最终仍会执行一次增强后的文本查询。
         init_result = await self._ensure_lightrag_initialized()
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
@@ -247,14 +250,14 @@ class QueryMixin:
         self.logger.info(f"Executing multimodal query: {query[:100]}...")
         self.logger.info(f"Query mode: {mode}")
 
-        # If no multimodal content, fallback to pure text query
+        # 没有额外多模态内容时直接走普通文本查询，避免不必要的描述生成。
         if not multimodal_content:
             self.logger.info("No multimodal content provided, executing text query")
             return await self.aquery(
                 query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-        # Generate cache key for multimodal query
+        # 多模态描述生成通常需要 LLM/VLM，先查缓存可以明显减少重复开销。
         cache_key = self._generate_multimodal_cache_key(
             query,
             multimodal_content,
@@ -263,7 +266,7 @@ class QueryMixin:
             **kwargs,
         )
 
-        # Check cache if available and enabled
+        # 如果缓存可用且已启用，则先检查缓存。
         cached_result = None
         if (
             hasattr(self, "lightrag")
@@ -288,7 +291,7 @@ class QueryMixin:
                 except Exception as e:
                     self.logger.debug(f"Error accessing multimodal query cache: {e}")
 
-        # Process multimodal content to generate enhanced query text
+        # 将图片/表格/公式等内容描述成文字，拼接到用户问题后再交给 LightRAG 检索。
         enhanced_query = await self._process_multimodal_query_content(
             query, multimodal_content
         )
@@ -297,12 +300,12 @@ class QueryMixin:
             f"Generated enhanced query length: {len(enhanced_query)} characters"
         )
 
-        # Execute enhanced query
+        # 增强后的查询仍复用普通 aquery，因此所有 LightRAG 查询参数保持一致。
         result = await self.aquery(
             enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
         )
 
-        # Save to cache if available and enabled
+        # 将最终答案写回 LightRAG 的 LLM 缓存命名空间，后续相同多模态输入可复用。
         if (
             hasattr(self, "lightrag")
             and self.lightrag
@@ -313,7 +316,7 @@ class QueryMixin:
                 "enable_llm_cache", True
             ):
                 try:
-                    # Create cache entry for multimodal query
+                    # 为多模态查询创建缓存条目。
                     cache_entry = {
                         "return": result,
                         "cache_type": "multimodal_query",
@@ -331,7 +334,7 @@ class QueryMixin:
                 except Exception as e:
                     self.logger.debug(f"Error saving multimodal query to cache: {e}")
 
-        # Ensure cache is persisted to disk
+        # 确保缓存持久化到磁盘。
         if (
             hasattr(self, "lightrag")
             and self.lightrag
@@ -367,14 +370,14 @@ class QueryMixin:
         Returns:
             str: VLM query result
         """
-        # Ensure VLM is available
+        # 使用 VLM 增强路径时必须有视觉模型函数，否则无法处理检索到的图片。
         if not hasattr(self, "vision_model_func") or not self.vision_model_func:
             raise ValueError(
                 "VLM enhanced query requires vision_model_func. "
                 "Please provide a vision model function when initializing RAGAnything."
             )
 
-        # Ensure LightRAG is initialized
+        # 确保 LightRAG 已初始化。
         init_result = await self._ensure_lightrag_initialized()
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
@@ -383,24 +386,24 @@ class QueryMixin:
 
         self.logger.info(f"Executing VLM enhanced query: {query[:100]}...")
 
-        # Clear previous image cache
+        # 清理上一轮查询留下的图片缓存，避免跨查询串图。
         if hasattr(self, "_current_images_base64"):
             delattr(self, "_current_images_base64")
 
-        # 1. Get original retrieval prompt (without generating final answer)
+        # 1. 先只获取 LightRAG 检索后的 prompt，不让它直接生成最终答案。
         query_param = QueryParam(mode=mode, only_need_prompt=True, **kwargs)
         raw_prompt = await self.lightrag.aquery(query, param=query_param)
 
         self.logger.debug("Retrieved raw prompt from LightRAG")
 
-        # 2. Extract and process image paths
+        # 2. 从检索上下文中找图片路径，验证安全性后转成 base64。
         enhanced_prompt, images_found = await self._process_image_paths_for_vlm(
             raw_prompt, extra_safe_dirs=extra_safe_dirs
         )
 
         if not images_found:
             self.logger.info("No valid images found, falling back to normal query")
-            # Fallback to normal query
+            # 没找到可用图片时退回普通文本查询，保证问题仍可回答。
             query_param = QueryParam(mode=mode, **kwargs)
             return await self.lightrag.aquery(
                 query, param=query_param, system_prompt=system_prompt
@@ -408,12 +411,12 @@ class QueryMixin:
 
         self.logger.info(f"Processed {images_found} images for VLM")
 
-        # 3. Build VLM message format
+        # 3. 将文本上下文和图片按标记位置组装成 VLM 消息。
         messages = self._build_vlm_messages_with_images(
             enhanced_prompt, query, system_prompt
         )
 
-        # 4. Call VLM for question answering
+        # 4. 直接调用视觉模型生成最终答案。
         result = await self._call_vlm_with_multimodal_content(messages)
 
         self.logger.info("VLM enhanced query completed")
@@ -434,6 +437,7 @@ class QueryMixin:
         """
         self.logger.info("Starting multimodal query content processing...")
 
+        # 增强查询以原始问题开头，后面按顺序附加每个多模态块的描述。
         enhanced_parts = [f"User query: {base_query}"]
 
         for i, content in enumerate(multimodal_content):
@@ -443,11 +447,11 @@ class QueryMixin:
             )
 
             try:
-                # Get appropriate processor
+                # 使用与入库阶段相同的处理器分发表，保持模态理解逻辑一致。
                 processor = get_processor_for_type(self.modal_processors, content_type)
 
                 if processor:
-                    # Generate content description
+                    # 有专用处理器时生成结构化描述，提高查询可检索性。
                     description = await self._generate_query_content_description(
                         processor, content, content_type
                     )
@@ -455,7 +459,7 @@ class QueryMixin:
                         f"\nRelated {content_type} content: {description}"
                     )
                 else:
-                    # If no appropriate processor, use basic description
+                    # 找不到处理器时保留基本字符串信息，避免直接丢弃用户提供的内容。
                     basic_desc = str(content)[:200]
                     enhanced_parts.append(
                         f"\nRelated {content_type} content: {basic_desc}"
@@ -463,7 +467,7 @@ class QueryMixin:
 
             except Exception as e:
                 self.logger.error(f"Error processing multimodal content: {str(e)}")
-                # Continue processing other content
+                # 单个内容失败时继续处理其他内容。
                 continue
 
         enhanced_query = "\n".join(enhanced_parts)
@@ -511,7 +515,7 @@ class QueryMixin:
         footnotes = content.get("image_footnote", content.get("img_footnote", []))
 
         if image_path and Path(image_path).exists():
-            # If image exists, use vision model to generate description
+            # 图片存在时，使用视觉模型生成描述。
             image_base64 = processor._encode_image_to_base64(image_path)
             if image_base64:
                 prompt = PROMPTS["QUERY_IMAGE_DESCRIPTION"]
@@ -522,7 +526,7 @@ class QueryMixin:
                 )
                 return description
 
-        # If image doesn't exist or processing failed, use existing information
+        # 图片不存在或处理失败时，回退使用已有元信息。
         parts = []
         if image_path:
             parts.append(f"Image path: {image_path}")
@@ -602,16 +606,16 @@ class QueryMixin:
         enhanced_prompt = prompt
         images_processed = 0
 
-        # Initialize image cache
+        # 图片内容暂存在实例变量中，后续构造 VLM messages 时按标记顺序取用。
         self._current_images_base64 = []
 
-        # Enhanced regex pattern for matching image paths
-        # Matches only the path ending with image file extensions
+        # 增强版正则用于匹配图片路径。
+        # 只匹配以图片扩展名结尾的路径。
         image_path_pattern = (
             r"Image Path:\s*([^\r\n]*?\.(?:jpg|jpeg|png|gif|bmp|webp|tiff|tif))"
         )
 
-        # First, let's see what matches we find
+        # 先统计能匹配到多少图片路径。
         matches = re.findall(image_path_pattern, prompt)
         self.logger.info(f"Found {len(matches)} image path matches in prompt")
 
@@ -621,25 +625,25 @@ class QueryMixin:
             image_path = match.group(1).strip()
             self.logger.debug(f"Processing image path: '{image_path}'")
 
-            # Validate path format (basic check)
+            # 基础校验路径格式。
             if not image_path or len(image_path) < 3:
                 self.logger.warning(f"Invalid image path format: {image_path}")
                 return match.group(0)  # Keep original
 
-            # Use utility function to validate image file
+            # 使用工具函数校验图片文件。
             is_valid = validate_image_file(image_path)
 
-            # Security check: only allow images from the workspace or output directories
-            # to prevent indirect prompt injection from reading arbitrary system files.
+            # 安全检查：只允许读取当前工作区、RAG 工作目录、解析输出目录或显式白名单目录。
+            # 这样可以防止检索上下文诱导模型读取任意本地文件。
             if is_valid:
                 abs_image_path = Path(image_path).resolve()
-                # Check if it's in the current working directory or subdirectories
+                # 检查图片是否位于当前工作目录或其子目录内。
                 try:
                     is_in_cwd = abs_image_path.is_relative_to(Path.cwd())
                 except ValueError:
                     is_in_cwd = False
 
-                # If a config is available, check against working_dir and parser_output_dir
+                # 如果配置可用，也检查 working_dir 和 parser_output_dir。
                 is_in_safe_dir = is_in_cwd
                 if hasattr(self, "config") and self.config:
                     try:
@@ -653,7 +657,7 @@ class QueryMixin:
                     except Exception:
                         pass
 
-                # Check against extra safe directories if provided
+                # 调用方可通过 extra_safe_dirs 显式扩展允许读取的图片目录。
                 if not is_in_safe_dir and extra_safe_dirs:
                     for safe_dir in extra_safe_dirs:
                         try:
@@ -676,15 +680,15 @@ class QueryMixin:
                 return match.group(0)  # Keep original if validation fails
 
             try:
-                # Encode image to base64 using utility function
+                # 图片验证通过后才编码为 base64，并记录到当前查询的临时缓存。
                 self.logger.debug(f"Attempting to encode image: {image_path}")
                 image_base64 = encode_image_to_base64(image_path)
                 if image_base64:
                     images_processed += 1
-                    # Save base64 to instance variable for later use
+                    # 将 base64 保存到实例变量，供后续构造 messages 使用。
                     self._current_images_base64.append(image_base64)
 
-                    # Keep original path info and add VLM marker
+                    # 保留原始路径信息，并添加 VLM 图片标记。
                     result = f"Image Path: {image_path}\n[VLM_IMAGE_{images_processed}]"
                     self.logger.debug(
                         f"Successfully processed image {images_processed}: {image_path}"
@@ -698,7 +702,7 @@ class QueryMixin:
                 self.logger.error(f"Failed to process image {image_path}: {e}")
                 return match.group(0)  # Keep original
 
-        # Execute replacement
+        # 执行路径替换。
         enhanced_prompt = re.sub(
             image_path_pattern, replace_image_path, enhanced_prompt
         )
@@ -721,7 +725,7 @@ class QueryMixin:
         images_base64 = getattr(self, "_current_images_base64", [])
 
         if not images_base64:
-            # Pure text mode
+            # 纯文本模式。
             return [
                 {
                     "role": "user",
@@ -729,19 +733,19 @@ class QueryMixin:
                 }
             ]
 
-        # Build multimodal content
+        # 构造 OpenAI 风格的多模态 content 数组：文本片段和图片按原顺序交错排列。
         content_parts = []
 
-        # Split text at image markers and insert images
+        # 根据 [VLM_IMAGE_n] 标记把图片插回对应上下文位置。
         text_parts = enhanced_prompt.split("[VLM_IMAGE_")
 
         for i, text_part in enumerate(text_parts):
             if i == 0:
-                # First text part
+                # 第一段文本。
                 if text_part.strip():
                     content_parts.append({"type": "text", "text": text_part})
             else:
-                # Find marker number and insert corresponding image
+                # 解析标记编号并插入对应图片。
                 marker_match = re.match(r"(\d+)\](.*)", text_part, re.DOTALL)
                 if marker_match:
                     image_num = (
@@ -749,7 +753,7 @@ class QueryMixin:
                     )  # Convert to 0-based index
                     remaining_text = marker_match.group(2)
 
-                    # Insert corresponding image
+                    # 插入对应图片。
                     if 0 <= image_num < len(images_base64):
                         content_parts.append(
                             {
@@ -760,11 +764,11 @@ class QueryMixin:
                             }
                         )
 
-                    # Insert remaining text
+                    # 插入剩余文本。
                     if remaining_text.strip():
                         content_parts.append({"type": "text", "text": remaining_text})
 
-        # Add user question
+        # 最后追加用户原问题，提醒 VLM 基于上下文和图片回答。
         content_parts.append(
             {
                 "type": "text",
@@ -805,12 +809,12 @@ class QueryMixin:
             system_prompt = messages[0]["content"]
 
             if isinstance(content, str):
-                # Pure text mode
+                # 纯文本模式：直接把上下文作为 prompt 传给视觉模型函数。
                 result = await self.vision_model_func(
                     content, system_prompt=system_prompt
                 )
             else:
-                # Multimodal mode - pass complete messages directly to VLM
+                # 多模态模式：把完整 messages 交给视觉模型函数，由适配层决定如何调用模型。
                 result = await self.vision_model_func(
                     "",  # Empty prompt since we're using messages format
                     messages=messages,
@@ -822,7 +826,7 @@ class QueryMixin:
             self.logger.error(f"VLM call failed: {e}")
             raise
 
-    # Synchronous versions of query methods
+    # 查询方法的同步版本。
     def query(self, query: str, mode: str = "mix", **kwargs) -> str:
         """
         Synchronous version of pure text query

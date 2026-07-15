@@ -68,7 +68,7 @@ class ProcessingCallback:
     parameters without breaking existing subclasses.
     """
 
-    # ── Parsing stage ─────────────────────────────────────────────
+    # ── 解析阶段 ─────────────────────────────────────────────
     def on_parse_start(self, file_path: str, parser: str = "", **kwargs: Any) -> None:
         """Called before document parsing begins."""
 
@@ -87,7 +87,7 @@ class ProcessingCallback:
     ) -> None:
         """Called when document parsing fails."""
 
-    # ── Text insertion stage ──────────────────────────────────────
+    # ── 文本插入阶段 ──────────────────────────────────────
     def on_text_insert_start(
         self, file_path: str, text_length: int = 0, **kwargs: Any
     ) -> None:
@@ -98,7 +98,7 @@ class ProcessingCallback:
     ) -> None:
         """Called after text content insertion succeeds."""
 
-    # ── Multimodal processing stage ───────────────────────────────
+    # ── 多模态处理阶段 ───────────────────────────────
     def on_multimodal_start(
         self, file_path: str, item_count: int = 0, **kwargs: Any
     ) -> None:
@@ -123,7 +123,7 @@ class ProcessingCallback:
     ) -> None:
         """Called after all multimodal content processing completes."""
 
-    # ── Query stage ───────────────────────────────────────────────
+    # ── 查询阶段 ───────────────────────────────────────────────
     def on_query_start(self, query: str, mode: str = "", **kwargs: Any) -> None:
         """Called before a query is executed."""
 
@@ -146,7 +146,7 @@ class ProcessingCallback:
     ) -> None:
         """Called when a query fails."""
 
-    # ── Document complete ─────────────────────────────────────────
+    # ── 文档完成阶段 ─────────────────────────────────────────
     def on_document_complete(
         self,
         file_path: str,
@@ -165,7 +165,7 @@ class ProcessingCallback:
     ) -> None:
         """Called when document processing fails at any stage."""
 
-    # ── Batch processing ──────────────────────────────────────────
+    # ── 批处理阶段 ──────────────────────────────────────────
     def on_batch_start(self, file_count: int = 0, **kwargs: Any) -> None:
         """Called when batch processing begins."""
 
@@ -189,7 +189,7 @@ class MetricsCallback(ProcessingCallback):
 
         metrics_cb = MetricsCallback()
         rag.callback_manager.register(metrics_cb)
-        # ... process documents ...
+        # ... 处理文档 ...
         print(metrics_cb.summary())
     """
 

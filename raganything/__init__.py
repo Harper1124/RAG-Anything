@@ -1,10 +1,10 @@
 from .raganything import RAGAnything as RAGAnything
 from .config import RAGAnythingConfig as RAGAnythingConfig
 
-# Core parser class is always available.
+# 核心解析器类始终可用。
 from .parser import Parser as Parser
 
-# Optional: parser plugin APIs (only present in newer versions / when feature PR is merged).
+# 可选：解析器插件 API（仅在较新版本或对应功能合入后存在）。
 try:
     from .parser import (
         register_parser as register_parser,
@@ -13,10 +13,10 @@ try:
         get_supported_parsers as get_supported_parsers,
     )
 except ImportError:
-    # Older versions without the custom parser registry: keep base import working.
+    # 旧版本没有自定义解析器注册表时，保持基础导入可用。
     pass
 
-# Optional: resilience utilities (may not exist in all installations).
+# 可选：韧性工具（某些安装版本中可能不存在）。
 try:
     from .resilience import (
         retry as retry,
@@ -24,13 +24,13 @@ try:
         CircuitBreaker as CircuitBreaker,
     )
 except ModuleNotFoundError:
-    # Resilience module not present in this build.
+    # 当前构建中不存在韧性模块。
     pass
 except ImportError:
-    # Symbols not available; ignore to avoid breaking import raganything.
+    # 符号不可用时忽略，避免破坏 import raganything。
     pass
 
-# Optional: processing callbacks.
+# 可选：处理回调。
 try:
     from .callbacks import (
         ProcessingCallback as ProcessingCallback,
@@ -43,7 +43,7 @@ except ModuleNotFoundError:
 except ImportError:
     pass
 
-# Optional: multilingual prompt manager.
+# 可选：多语言提示词管理器。
 try:
     from .prompt_manager import (
         set_prompt_language as set_prompt_language,
@@ -67,7 +67,7 @@ __all__ = [
     "Parser",
 ]
 
-# Feature-gated exports: only add names that are actually available in this build.
+# 受功能开关控制的导出：只添加当前构建中实际可用的名称。
 if "register_parser" in globals():
     __all__.extend(
         [

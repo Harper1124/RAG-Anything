@@ -47,10 +47,9 @@ from xml.etree import ElementTree as ET
 
 logger = logging.getLogger(__name__)
 
-# --- XML namespaces used in WordprocessingML / OMML ----------------------
-# These are the namespace URIs declared by every Word document part. We use
-# them to construct fully qualified tag names so that lookups are robust to
-# arbitrary namespace prefix choices in the source XML.
+# --- WordprocessingML / OMML 使用的 XML 命名空间 ----------------------
+# 这些是每个 Word 文档部件声明的命名空间 URI。这里用它们构造完整限定标签名，
+# 让查找逻辑不受源 XML 中任意命名空间前缀选择的影响。
 NS = {
     "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -59,9 +58,8 @@ NS = {
 _M = "{" + NS["m"] + "}"
 _W = "{" + NS["w"] + "}"
 
-# OMML "n-ary" operator characters and their LaTeX equivalents. Word stores
-# the operator as a Unicode codepoint inside m:naryPr/m:chr; if the chr
-# attribute is absent it defaults to the integral sign (\u222b).
+# 这里定义 OMML “n-ary” 运算符字符及其 LaTeX 等价形式。Word 会把运算符作为
+# 并以 Unicode 码点存储在 m:naryPr/m:chr 中；如果缺少 chr 属性，则默认是积分号（\u222b）。
 _NARY_OPERATORS: Dict[str, str] = {
     "\u2211": r"\sum",  # SUMMATION
     "\u220f": r"\prod",  # PRODUCT
@@ -78,9 +76,8 @@ _NARY_OPERATORS: Dict[str, str] = {
     "\u2a02": r"\bigotimes",
 }
 
-# A small mapping of Unicode math symbols Word likes to use in m:t runs.
-# The set is intentionally minimal; anything not in the table is passed
-# through unchanged so that ``\alpha`` and ``α`` both remain searchable.
+# 这里定义 Word 常在 m:t run 中使用的一小组 Unicode 数学符号映射。
+# 这个集合有意保持最小；表中没有的内容会原样透传，让 ``\alpha`` 和 ``α`` 都仍可检索。
 _SYMBOL_TO_LATEX: Dict[str, str] = {
     "\u00b1": r"\pm",
     "\u00d7": r"\times",
@@ -105,7 +102,7 @@ _SYMBOL_TO_LATEX: Dict[str, str] = {
 }
 
 
-# --- Public API ----------------------------------------------------------
+# --- 公共 API ----------------------------------------------------------
 
 
 def extract_omml_equations(
@@ -167,16 +164,15 @@ def extract_omml_equations(
         raise ValueError(f"Could not parse word/document.xml in {path}: {e}") from e
 
     results: List[Dict[str, Any]] = []
-    # iter() walks the entire tree in document order, which is exactly what
-    # we want: the resulting list is ordered the same way Word renders the
-    # equations on screen.
+    # 调用 iter() 会按文档顺序遍历整棵树，这正是这里需要的行为：
+    # 生成的列表顺序与 Word 在屏幕上渲染公式的顺序一致。
     seen: set = set()
     for elem in root.iter(_M + "oMath"):
         elem_id = id(elem)
         if elem_id in seen:
             continue
-        # Skip nested oMath inside another oMath (defensive; Word does not
-        # nest oMath, but custom XML manipulation could).
+        # 跳过嵌套在另一个 oMath 中的 oMath（防御性处理；
+        # 一般 Word 不会嵌套 oMath，但自定义 XML 操作可能造成这种情况）。
         parent_is_omath = False
         for ancestor in root.iter(_M + "oMath"):
             if ancestor is elem:
@@ -330,7 +326,7 @@ def enrich_content_list_with_docx_equations(
     return enriched
 
 
-# --- OMML → LaTeX recursive transformer ----------------------------------
+# --- OMML → LaTeX 递归转换器 ----------------------------------
 
 
 def omml_to_latex(element: ET.Element) -> str:
@@ -366,7 +362,7 @@ def _convert(element: Optional[ET.Element]) -> str:
     if handler is not None:
         return handler(element)
 
-    # Generic fallback: concatenate child conversions, then own text.
+    # 通用兜底：先拼接子节点转换结果，再拼接自身文本。
     parts = [_text_for(element)]
     for child in element:
         parts.append(_convert(child))
@@ -409,11 +405,10 @@ def _first_child(element: ET.Element, tag: str) -> Optional[ET.Element]:
 
 
 def _convert_children(element: Optional[ET.Element]) -> str:
-    # Tolerate a missing child element: handlers like _h_fraction or
-    # _h_radical pass the result of _first_child() directly here, which can
-    # be None when the source DOCX is malformed (a fraction without m:num,
-    # a radical without m:e, ...). Returning "" keeps the converter on its
-    # recall-over-correctness contract instead of raising.
+    # 容忍缺失子元素：_h_fraction、_h_radical 等处理器会把 _first_child()
+    # 的结果直接传进来；源 DOCX 异常时该结果可能是 None（例如分式缺少 m:num、
+    # 根式缺少 m:e 等）。返回 "" 可以保持转换器“优先召回而非严格正确”的约定，
+    # 而不是直接抛异常。
     if element is None:
         return ""
     parts = []
@@ -424,10 +419,9 @@ def _convert_children(element: Optional[ET.Element]) -> str:
     return "".join(parts)
 
 
-# --- Per-element handlers -------------------------------------------------
+# --- 单元素处理器 -------------------------------------------------
 #
-# Each handler is responsible for producing the LaTeX equivalent of one OMML
-# construct and for recursing into its semantically meaningful children.
+# 每个处理器负责为一种 OMML 结构生成对应 LaTeX，并递归处理其语义相关的子节点。
 
 
 def _h_omath(element: ET.Element) -> str:
@@ -435,12 +429,12 @@ def _h_omath(element: ET.Element) -> str:
 
 
 def _h_omath_para(element: ET.Element) -> str:
-    # Display math container; we just join inner equations with a space.
+    # 展示型公式容器；这里仅用空格连接内部公式。
     return " ".join(_convert(c) for c in _children_by_tag(element, "oMath"))
 
 
 def _h_run(element: ET.Element) -> str:
-    # m:r is a math "run" containing m:t text nodes.
+    # 结构 m:r 是数学 run，其中包含 m:t 文本节点。
     parts = []
     for t in _children_by_tag(element, "t"):
         parts.append(_text_for(t))
@@ -485,7 +479,7 @@ def _h_sub_superscript(element: ET.Element) -> str:
 
 
 def _h_pre_sub_superscript(element: ET.Element) -> str:
-    # m:sPre — a pre-script: prescripts to the left of the base.
+    # 结构 m:sPre 是前置上下标：上下标位于基底左侧。
     base = _first_child(element, "e")
     sub = _first_child(element, "sub")
     sup = _first_child(element, "sup")
@@ -510,15 +504,13 @@ def _h_radical(element: ET.Element) -> str:
 
 
 def _h_nary(element: ET.Element) -> str:
-    # m:nary — n-ary operator (sum, integral, etc.). The operator character
-    # lives in m:naryPr/m:chr/@m:val; defaults to the integral sign per ECMA-376.
+    # 结构 m:nary 是 n 元运算符（求和、积分等）。运算符字符位于
+    # 路径 m:naryPr/m:chr/@m:val；按 ECMA-376 默认是积分号。
     pr = _first_child(element, "naryPr")
-    # ECMA-376 §22.1.2.74: when m:chr is absent the operator defaults to
-    # the integral sign. When m:chr is present but its value is not in our
-    # LaTeX table, fall back to the original Unicode character rather than
-    # silently rewriting it to \int — preserving the symbol keeps the
-    # equation searchable for downstream RAG even when the operator is
-    # exotic (e.g. \bigsqcup, \bigwedge, custom math fonts).
+    # 根据 ECMA-376 §22.1.2.74：缺少 m:chr 时运算符默认为积分号。
+    # 如果 m:chr 存在但值不在 LaTeX 映射表中，则回退为原始 Unicode 字符，
+    # 而不是静默改写为 \int。保留符号可让下游 RAG 仍能检索到该公式，
+    # 即使运算符较少见（如 \bigsqcup、\bigwedge 或自定义数学字体）。
     op = r"\int"
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
@@ -542,13 +534,13 @@ def _h_nary(element: ET.Element) -> str:
 
 
 def _h_function(element: ET.Element) -> str:
-    # m:func — applied function such as sin, cos, log, ln. fName provides
-    # the function name (typically a m:r run); m:e provides the argument.
+    # 结构 m:func 是应用函数，如 sin、cos、log、ln。fName 提供函数名
+    # （通常是一个 m:r run），m:e 提供参数。
     fname = _first_child(element, "fName")
     arg = _first_child(element, "e")
     name = _convert_children(fname).strip() if fname is not None else ""
     arg_latex = _convert_children(arg) if arg is not None else ""
-    # If the name matches a known LaTeX command, keep it as a control sequence.
+    # 如果名称匹配已知 LaTeX 命令，则保留为控制序列。
     known = {
         "sin",
         "cos",
@@ -580,8 +572,8 @@ def _h_function(element: ET.Element) -> str:
 
 
 def _h_delimiter(element: ET.Element) -> str:
-    # m:d — delimited expression. m:dPr/@begChr and @endChr give the actual
-    # opening/closing characters; defaults are parentheses.
+    # 结构 m:d 是带分隔符表达式。m:dPr/@begChr 和 @endChr 给出实际左右分隔符；
+    # 默认是圆括号。
     pr = _first_child(element, "dPr")
     beg, end, sep = "(", ")", ","
     if pr is not None:
@@ -631,7 +623,7 @@ def _h_matrix(element: ET.Element) -> str:
 
 
 def _h_bar(element: ET.Element) -> str:
-    # m:bar — accent bar; pos="top" → overline, pos="bot" → underline.
+    # 结构 m:bar 是横线重音；pos="top" 表示上划线，pos="bot" 表示下划线。
     pr = _first_child(element, "barPr")
     pos = "top"
     if pr is not None:
@@ -644,7 +636,7 @@ def _h_bar(element: ET.Element) -> str:
 
 
 def _h_acc(element: ET.Element) -> str:
-    # m:acc — accent (hat, tilde, dot, etc.). m:accPr/m:chr gives the char.
+    # 结构 m:acc 是重音（hat、tilde、dot 等）。m:accPr/m:chr 给出字符。
     pr = _first_child(element, "accPr")
     chr_val = "\u0302"  # combining circumflex (hat) by default
     if pr is not None:
@@ -666,8 +658,8 @@ def _h_acc(element: ET.Element) -> str:
 
 
 def _h_group_chr(element: ET.Element) -> str:
-    # m:groupChr — group expression with a character on top or bottom (e.g.
-    # an over-brace). We emit the most common forms and fall through.
+    # 结构 m:groupChr 是顶部或底部带字符的分组表达式（例如上花括号）。
+    # 这里输出最常见形式，其他情况继续走兜底逻辑。
     pr = _first_child(element, "groupChrPr")
     chr_val = ""
     pos = "top"
@@ -714,8 +706,8 @@ def _h_pass_through(element: ET.Element) -> str:
     return _convert_children(element)
 
 
-# Map of OMML local-name → handler. Anything not listed falls through to the
-# generic recursive descent in :func:`_convert`, which preserves text content.
+# 这是 OMML local-name 到处理器的映射。未列出的结构会回退到 :func:`_convert`
+# 中的通用递归下降逻辑，以保留文本内容。
 _HANDLERS: Dict[str, Any] = {
     "oMath": _h_omath,
     "oMathPara": _h_omath_para,
@@ -738,7 +730,7 @@ _HANDLERS: Dict[str, Any] = {
     "limUpp": _h_lim_upp,
     "box": _h_box,
     "phant": _h_phantom,
-    # Pass-through containers that have no LaTeX equivalent of their own.
+    # 自身没有 LaTeX 等价形式的透传容器。
     "e": _h_pass_through,
     "num": _h_pass_through,
     "den": _h_pass_through,

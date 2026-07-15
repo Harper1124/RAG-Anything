@@ -64,7 +64,7 @@ class PromptRegistry:
 
 PROMPTS = PromptRegistry()
 
-# System prompts for different analysis types
+# 不同分析类型的系统提示词
 PROMPTS["IMAGE_ANALYSIS_SYSTEM"] = (
     "You are an expert image analyst. Provide detailed, accurate descriptions."
 )
@@ -81,7 +81,7 @@ PROMPTS["GENERIC_ANALYSIS_SYSTEM"] = (
     "You are an expert content analyst specializing in {content_type} content."
 )
 
-# Image analysis prompt template
+# 图片分析提示词模板
 PROMPTS[
     "vision_prompt"
 ] = """Please analyze this image in detail and provide a JSON response with the following structure:
@@ -111,7 +111,7 @@ Additional context:
 Focus on providing accurate, detailed visual analysis that would be useful for knowledge retrieval.
 Use a semantic entity_name; do not return file names or figure numbers such as figure_30_1 unless they are the actual title."""
 
-# Image analysis prompt with context support
+# 支持上下文的图片分析提示词
 PROMPTS[
     "vision_prompt_with_context"
 ] = """Please analyze this image in detail, considering the surrounding context. Provide a JSON response with the following structure:
@@ -147,7 +147,7 @@ Image details:
 Focus on providing accurate, detailed visual analysis that incorporates the context and would be useful for knowledge retrieval.
 Use a semantic entity_name; do not return file names or figure numbers such as figure_30_1 unless they are the actual title."""
 
-# Image analysis prompt with text fallback
+# 带文本兜底的图片分析提示词
 PROMPTS["text_prompt"] = """Based on the following image information, provide analysis:
 
 Image Path: {image_path}
@@ -156,7 +156,7 @@ Footnotes: {footnotes}
 
 {vision_prompt}"""
 
-# Table analysis prompt template
+# 表格分析提示词模板
 PROMPTS[
     "table_prompt"
 ] = """Please analyze this table content and provide a JSON response with the following structure:
@@ -185,7 +185,7 @@ Footnotes: {table_footnote}
 
 Focus on extracting meaningful insights and relationships from the tabular data."""
 
-# Table analysis prompt with context support
+# 支持上下文的表格分析提示词
 PROMPTS[
     "table_prompt_with_context"
 ] = """Please analyze this table content considering the surrounding context, and provide a JSON response with the following structure:
@@ -218,7 +218,7 @@ Footnotes: {table_footnote}
 
 Focus on extracting meaningful insights and relationships from the tabular data in the context of the surrounding content."""
 
-# Equation analysis prompt template
+# 公式分析提示词模板
 PROMPTS[
     "equation_prompt"
 ] = """Please analyze this mathematical equation and provide a JSON response with the following structure:
@@ -246,7 +246,7 @@ Format: {equation_format}
 
 Focus on providing mathematical insights and explaining the equation's significance."""
 
-# Equation analysis prompt with context support
+# 支持上下文的公式分析提示词
 PROMPTS[
     "equation_prompt_with_context"
 ] = """Please analyze this mathematical equation considering the surrounding context, and provide a JSON response with the following structure:
@@ -278,7 +278,7 @@ Format: {equation_format}
 
 Focus on providing mathematical insights and explaining the equation's significance within the broader context."""
 
-# Generic content analysis prompt template
+# 通用内容分析提示词模板
 PROMPTS[
     "generic_prompt"
 ] = """Please analyze this {content_type} content and provide a JSON response with the following structure:
@@ -302,7 +302,7 @@ Content: {content}
 
 Focus on extracting meaningful information that would be useful for knowledge retrieval."""
 
-# Generic content analysis prompt with context support
+# 支持上下文的通用内容分析提示词
 PROMPTS[
     "generic_prompt_with_context"
 ] = """Please analyze this {content_type} content considering the surrounding context, and provide a JSON response with the following structure:
@@ -330,7 +330,7 @@ Content: {content}
 
 Focus on extracting meaningful information that would be useful for knowledge retrieval and understanding the content's role in the broader context."""
 
-# Modal chunk templates
+# 多模态 chunk 模板
 PROMPTS["image_chunk"] = """
 Image Content Analysis:
 - Section Path: {section_path}
@@ -360,7 +360,7 @@ Content: {content}
 
 Analysis: {enhanced_caption}"""
 
-# Query-related prompts
+# 查询相关提示词
 PROMPTS["QUERY_IMAGE_DESCRIPTION"] = (
     "Please briefly describe the main content, key elements, and important information in this image."
 )

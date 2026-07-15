@@ -4,6 +4,9 @@ Document processing functionality for RAGAnything
 Contains methods for parsing documents and processing multimodal content
 """
 
+# 中文导读：这个模块承载“文件 -> 解析结果 -> 文本入库 -> 多模态入库”的主流程，
+# 同时维护解析缓存、doc_status 状态和多模态处理完成标记。
+
 from __future__ import annotations
 
 import os
@@ -62,10 +65,11 @@ class ProcessorMixin:
             str: Cache key for the file and configuration
         """
 
-        # Get file modification time
+        # 缓存 key 同时绑定文件路径、修改时间、解析器和关键解析参数；
+        # 文件或参数任一变化都会自然生成新 key。
         mtime = file_path.stat().st_mtime
 
-        # Create configuration dict for cache key
+        # 只把会影响解析结果的配置写入签名，避免无关 kwargs 造成缓存失效。
         config_dict = {
             "file_path": str(file_path.absolute()),
             "mtime": mtime,
@@ -73,7 +77,7 @@ class ProcessorMixin:
             "parse_method": parse_method or self.config.parse_method,
         }
 
-        # Add relevant kwargs to config
+        # 将相关 kwargs 加入配置签名。
         relevant_kwargs = {
             k: v
             for k, v in kwargs.items()
@@ -91,7 +95,7 @@ class ProcessorMixin:
         }
         config_dict.update(relevant_kwargs)
 
-        # Generate hash from config
+        # 使用排序后的 JSON 做哈希，保证相同配置在不同运行中得到稳定 key。
         config_str = json.dumps(config_dict, sort_keys=True)
         cache_key = hashlib.md5(config_str.encode()).hexdigest()
 
@@ -211,15 +215,15 @@ class ProcessorMixin:
         """
         from lightrag.utils import compute_mdhash_id
 
-        # Extract key content for ID generation
+        # 用解析后的核心内容生成 doc_id，使相同内容在不同路径下也能保持稳定。
         content_hash_data = []
 
         for item in content_list:
             if isinstance(item, dict):
-                # For text content, use the text
+                # 文本内容使用正文文本。
                 if item.get("type") == "text" and item.get("text"):
                     content_hash_data.append(item["text"].strip())
-                # For other content types, use key identifiers
+                # 其他内容类型使用关键标识字段。
                 elif item.get("type") == "image" and item.get("img_path"):
                     content_hash_data.append(f"image:{item['img_path']}")
                 elif item.get("type") == "table" and item.get("table_body"):
@@ -227,13 +231,13 @@ class ProcessorMixin:
                 elif item.get("type") == "equation" and item.get("text"):
                     content_hash_data.append(f"equation:{item['text']}")
                 else:
-                    # For other types, use string representation
+                    # 其他类型回退为字符串表示。
                     content_hash_data.append(str(item))
 
-        # Create a content signature
+        # 将不同块串成内容签名，再交给 LightRAG 的 hash 工具生成标准 doc- 前缀 ID。
         content_signature = "\n".join(content_hash_data)
 
-        # Generate doc_id from content
+        # 根据内容生成 doc_id。
         doc_id = compute_mdhash_id(content_signature, prefix="doc-")
 
         return doc_id
@@ -261,7 +265,7 @@ class ProcessorMixin:
             if not cached_data:
                 return None
 
-            # Check file modification time
+            # 先比对文件修改时间；磁盘文件变化后，旧解析结果不再可信。
             current_mtime = file_path.stat().st_mtime
             cached_mtime = cached_data.get("mtime", 0)
 
@@ -269,14 +273,14 @@ class ProcessorMixin:
                 self.logger.debug(f"Cache invalid - file modified: {cache_key}")
                 return None
 
-            # Check parsing configuration
+            # 再比对解析配置；同一文件用不同 OCR/页码/后端也应重新解析。
             cached_config = cached_data.get("parse_config", {})
             current_config = {
                 "parser": self.config.parser,
                 "parse_method": parse_method or self.config.parse_method,
             }
 
-            # Add relevant kwargs to current config
+            # 将相关 kwargs 加入当前配置。
             relevant_kwargs = {
                 k: v
                 for k, v in kwargs.items()
@@ -341,16 +345,16 @@ class ProcessorMixin:
             return
 
         try:
-            # Get file modification time
+            # 缓存中记录 mtime 和解析配置，读取时用它们判断是否还能复用。
             file_mtime = file_path.stat().st_mtime
 
-            # Create parsing configuration
+            # 只保存会影响解析结果的参数，避免缓存元数据过度膨胀。
             parse_config = {
                 "parser": self.config.parser,
                 "parse_method": parse_method or self.config.parse_method,
             }
 
-            # Add relevant kwargs to config
+            # 将相关 kwargs 加入配置。
             relevant_kwargs = {
                 k: v
                 for k, v in kwargs.items()
@@ -379,7 +383,7 @@ class ProcessorMixin:
                 }
             }
             await self.parse_cache.upsert(cache_data)
-            # Ensure data is persisted to disk
+            # 确保数据持久化到磁盘。
             await self.parse_cache.index_done_callback()
             self.logger.info(f"Stored parsing result in cache: {cache_key}")
         except Exception as e:
@@ -406,7 +410,7 @@ class ProcessorMixin:
         Returns:
             tuple[List[Dict[str, Any]], str]: (content_list, doc_id)
         """
-        # Use config defaults if not provided
+        # 参数未显式传入时统一回落到配置对象，保证 API 与配置文件行为一致。
         if output_dir is None:
             output_dir = self.config.parser_output_dir
         if parse_method is None:
@@ -430,10 +434,10 @@ class ProcessorMixin:
                 parser=self.config.parser,
             )
 
-        # Generate cache key based on file and configuration
+        # 解析前先查缓存；命中时可以跳过外部解析器，尤其对 PDF/OCR 很省时间。
         cache_key = self._generate_cache_key(file_path, parse_method, **kwargs)
 
-        # Check cache first
+        # 缓存命中也会触发回调，方便上层监控统计真实耗时和块数量。
         cached_result = await self._get_cached_result(
             cache_key, file_path, parse_method, **kwargs
         )
@@ -455,7 +459,7 @@ class ProcessorMixin:
                 )
             return content_list, doc_id
 
-        # Choose appropriate parsing method based on file extension
+        # 根据扩展名选择解析入口；各解析器内部再处理具体后端差异。
         ext = file_path.suffix.lower()
 
         try:
@@ -464,7 +468,7 @@ class ProcessorMixin:
                 doc_parser = get_parser(self.config.parser)
                 self.doc_parser = doc_parser
 
-            # Log parser and method information
+            # 记录解析器和解析方法信息。
             self.logger.info(
                 f"Using {self.config.parser} parser with method: {parse_method}"
             )
@@ -497,7 +501,7 @@ class ProcessorMixin:
                         **kwargs,
                     )
                 except NotImplementedError:
-                    # Fallback to MinerU for image parsing if current parser doesn't support it
+                    # 当前解析器不支持图片时回退到 MinerU，尽量保持图片输入可用。
                     self.logger.warning(
                         f"{self.config.parser} parser doesn't support image parsing, falling back to MinerU"
                     )
@@ -528,7 +532,7 @@ class ProcessorMixin:
                     **kwargs,
                 )
             else:
-                # For other or unknown formats, use generic parser
+                # 其他或未知格式使用通用解析入口。
                 self.logger.info(
                     f"Using generic parser for {ext} file (method={parse_method})..."
                 )
@@ -569,20 +573,20 @@ class ProcessorMixin:
         if len(content_list) == 0:
             raise ValueError("Parsing failed: No content was extracted")
 
-        # Generate doc_id based on content
+        # 用解析内容生成稳定 doc_id，而不是依赖文件名。
         doc_id = self._generate_content_based_doc_id(content_list)
 
-        # Store result in cache
+        # 解析成功后写入缓存，下一次相同文件和参数可直接复用 content_list/doc_id。
         await self._store_cached_result(
             cache_key, content_list, doc_id, file_path, parse_method, **kwargs
         )
 
-        # Display content statistics if requested
+        # 按需显示内容统计。
         if display_stats:
             self.logger.info("\nContent Information:")
             self.logger.info(f"* Total blocks in content_list: {len(content_list)}")
 
-            # Count elements by type
+            # 按类型统计内容块数量。
             block_types: Dict[str, int] = {}
             for block in content_list:
                 if isinstance(block, dict):
@@ -639,7 +643,7 @@ class ProcessorMixin:
                 doc_id=doc_id,
             )
 
-        # Ensure LightRAG is initialized before accessing its storages
+        # 多模态处理需要访问 LightRAG 的 chunk/vector/graph 存储，先确保它们可用。
         init_result = await self._ensure_lightrag_initialized()
         if not init_result or not init_result.get("success"):
             self.logger.error(
@@ -647,11 +651,12 @@ class ProcessorMixin:
             )
             return
 
-        # Check multimodal processing status - handle LightRAG's early DocStatus.PROCESSED marking
+        # 注意：LightRAG 可能在“正文处理完成”后先把文档标为 PROCESSED；
+        # 这里额外检查 multimodal_processed，避免漏处理或重复处理多模态块。
         try:
             existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
             if existing_doc_status:
-                # Check if multimodal content is already processed
+                # 检查多模态内容是否已经处理完成。
                 multimodal_processed = await self._get_multimodal_processed_flag(
                     doc_id, existing_doc_status
                 )
@@ -662,14 +667,14 @@ class ProcessorMixin:
                     )
                     return
 
-                # Even if status is DocStatus.PROCESSED (text processing done),
-                # we still need to process multimodal content if not yet done
+                # 即使状态已是 DocStatus.PROCESSED（正文处理完成），
+                # 只要多模态尚未完成，仍需继续处理多模态内容。
                 doc_status = existing_doc_status.get("status", "")
                 if doc_status == DocStatus.PROCESSED and not multimodal_processed:
                     self.logger.info(
                         f"Document {doc_id} text processing is complete, but multimodal content still needs processing"
                     )
-                    # Continue with multimodal processing
+                    # 继续执行多模态处理。
                 elif doc_status == DocStatus.PROCESSED and multimodal_processed:
                     self.logger.info(
                         f"Document {doc_id} is fully processed (text + multimodal)"
@@ -678,9 +683,9 @@ class ProcessorMixin:
 
         except Exception as e:
             self.logger.debug(f"Error checking document status for {doc_id}: {e}")
-            # Continue with processing if cache check fails
+            # 状态检查失败时继续处理，避免缓存问题阻塞主流程。
 
-        # Use ProcessorMixin's own batch processing that can handle multiple content types
+        # 优先走类型感知批处理，统一生成多模态描述、chunk、实体和关系。
         log_message = "Starting multimodal content processing..."
         self.logger.info(log_message)
         if pipeline_status_lock and pipeline_status:
@@ -693,7 +698,7 @@ class ProcessorMixin:
                 multimodal_items=multimodal_items, file_path=file_path, doc_id=doc_id
             )
 
-            # Mark multimodal content as processed and update final status
+            # 批处理成功后标记多模态阶段完成，最终文档状态才算完整。
             await self._mark_multimodal_processing_complete(doc_id)
 
             log_message = "Multimodal content processing complete"
@@ -715,13 +720,13 @@ class ProcessorMixin:
 
         except Exception as e:
             self.logger.error(f"Error in multimodal processing: {e}")
-            # Fallback to individual processing if batch processing fails
+            # 批处理失败时降级为逐条处理，提高容错性，避免整个文档直接失败。
             self.logger.warning("Falling back to individual multimodal processing")
             await self._process_multimodal_content_individual(
                 multimodal_items, file_path, doc_id
             )
 
-            # Mark multimodal content as processed even after fallback
+            # 即使走了回退路径，也标记多模态内容已处理。
             await self._mark_multimodal_processing_complete(doc_id)
 
     async def _process_multimodal_content_individual(
@@ -735,14 +740,14 @@ class ProcessorMixin:
             file_path: File path (for reference)
             doc_id: Document ID for proper chunk association
         """
-        # Use full path or basename based on config
+        # 逐条回退路径仍遵循 use_full_path 配置，保证引用来源格式一致。
         file_name = self._get_file_reference(file_path)
 
-        # Collect all chunk results for batch processing (similar to text content processing)
+        # 先收集所有多模态 chunk 结果，再统一写入图谱，减少中途失败造成的半成品。
         all_chunk_results = []
         multimodal_chunk_ids = []
 
-        # Get current text chunks count to set proper order indexes for multimodal chunks
+        # 多模态 chunk 接在正文 chunk 之后，保持同一文档内的顺序可追踪。
         existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
         existing_chunks_count = (
             existing_doc_status.get("chunks_count", 0) if existing_doc_status else 0
@@ -755,18 +760,18 @@ class ProcessorMixin:
                     f"Processing item {i + 1}/{len(multimodal_items)}: {content_type} content"
                 )
 
-                # Select appropriate processor
+                # 根据内容类型选择专用处理器；没有专用处理器时使用 generic 兜底。
                 processor = get_processor_for_type(self.modal_processors, content_type)
 
                 if processor:
-                    # Prepare item info for context extraction
+                    # 参数 item_info 提供页码和原始索引，用于从 content_list 提取邻近上下文。
                     item_info = {
                         "page_idx": item.get("page_idx", 0),
                         "index": item.get("_content_list_index", i),
                         "type": content_type,
                     }
 
-                    # Process content and get chunk results instead of immediately merging
+                    # 处理器返回增强描述与实体信息，稍后统一合并进图谱。
                     (
                         enhanced_caption,
                         entity_info,
@@ -782,10 +787,10 @@ class ProcessorMixin:
                         + i,  # Proper order index
                     )
 
-                    # Collect chunk results for batch processing
+                    # 收集 chunk 结果，稍后批量处理。
                     all_chunk_results.extend(chunk_results)
 
-                    # Extract chunk ID from the entity_info (actual chunk_id created by processor)
+                    # 从 entity_info 中提取处理器实际创建的 chunk_id。
                     if entity_info and "chunk_id" in entity_info:
                         chunk_id = entity_info["chunk_id"]
                         multimodal_chunk_ids.append(chunk_id)
@@ -803,23 +808,23 @@ class ProcessorMixin:
                 self.logger.debug("Exception details:", exc_info=True)
                 continue
 
-        # Update doc_status to include multimodal chunks in the standard chunks_list
+        # 更新 doc_status，将多模态 chunk 纳入标准 chunks_list。
         if multimodal_chunk_ids:
             try:
-                # Get current document status
+                # 获取当前文档状态。
                 current_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
 
                 if current_doc_status:
                     existing_chunks_list = current_doc_status.get("chunks_list", [])
                     existing_chunks_count = current_doc_status.get("chunks_count", 0)
 
-                    # Add multimodal chunks to the standard chunks_list
+                    # 将多模态 chunk 加入标准 chunks_list。
                     updated_chunks_list = existing_chunks_list + multimodal_chunk_ids
                     updated_chunks_count = existing_chunks_count + len(
                         multimodal_chunk_ids
                     )
 
-                    # Update document status with integrated chunk list
+                    # 用整合后的 chunk 列表更新文档状态。
                     await self.lightrag.doc_status.upsert(
                         {
                             doc_id: {
@@ -831,7 +836,7 @@ class ProcessorMixin:
                         }
                     )
 
-                    # Ensure doc_status update is persisted to disk
+                    # 确保 doc_status 更新持久化到磁盘。
                     await self.lightrag.doc_status.index_done_callback()
 
                     self.logger.info(
@@ -843,7 +848,7 @@ class ProcessorMixin:
                     f"Error updating doc_status with multimodal chunks: {e}"
                 )
 
-        # Batch merge all multimodal content results (similar to text content processing)
+        # 批量合并所有多模态处理结果，流程类似正文处理。
         if all_chunk_results:
             from lightrag.operate import merge_nodes_and_edges
             from lightrag.kg.shared_storage import (
@@ -851,7 +856,7 @@ class ProcessorMixin:
                 get_pipeline_status_lock,
             )
 
-            # Get pipeline status and lock from shared storage
+            # 从共享存储获取 pipeline 状态和锁。
             pipeline_status = await get_namespace_data("pipeline_status")
             pipeline_status_lock = get_pipeline_status_lock()
 
@@ -878,7 +883,7 @@ class ProcessorMixin:
 
         self.logger.info("Individual multimodal content processing complete")
 
-        # Mark multimodal content as processed
+        # 标记多模态内容已处理。
         await self._mark_multimodal_processing_complete(doc_id)
 
     async def _process_multimodal_content_batch_type_aware(
@@ -897,7 +902,7 @@ class ProcessorMixin:
             self.logger.debug("No multimodal content to process")
             return
 
-        # Get existing chunks count for proper order indexing
+        # 读取正文已有 chunk 数量，多模态 chunk 从其后继续编号。
         try:
             existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
             existing_chunks_count = (
@@ -906,18 +911,18 @@ class ProcessorMixin:
         except Exception:
             existing_chunks_count = 0
 
-        # Use LightRAG's concurrency control
+        # 复用 LightRAG 的并发上限，避免多模态 LLM 调用压垮后端。
         semaphore = asyncio.Semaphore(getattr(self.lightrag, "max_parallel_insert", 2))
 
-        # Progress tracking variables
+        # 进度跟踪变量。
         total_items = len(multimodal_items)
         completed_count = 0
         progress_lock = asyncio.Lock()
 
-        # Log processing start
+        # 记录处理开始。
         self.logger.info(f"Starting to process {total_items} multimodal content items")
 
-        # Stage 1: Concurrent generation of descriptions using correct processors for each type
+        # 阶段 1：并发调用对应模态的处理器生成描述和主实体信息。
         async def process_single_item_with_correct_processor(
             item: Dict[str, Any], index: int, file_path: str
         ):
@@ -927,7 +932,7 @@ class ProcessorMixin:
                 try:
                     content_type = item.get("type", "unknown")
 
-                    # Select the correct processor based on content type
+                    # 按内容类型选择图片/表格/公式/generic 处理器。
                     processor = get_processor_for_type(
                         self.modal_processors, content_type
                     )
@@ -944,7 +949,7 @@ class ProcessorMixin:
                         "type": content_type,
                     }
 
-                    # Call the correct processor's description generation method
+                    # 这里只生成描述，不立即写存储，便于后面按 LightRAG 批量格式落库。
                     (
                         description,
                         entity_info,
@@ -955,7 +960,7 @@ class ProcessorMixin:
                         entity_name=None,  # Let LLM auto-generate
                     )
 
-                    # Update progress (non-blocking)
+                    # 进度更新放在轻量锁里，避免多个并发任务同时写计数。
                     async with progress_lock:
                         completed_count += 1
                         if (
@@ -980,7 +985,7 @@ class ProcessorMixin:
                     }
 
                 except Exception as e:
-                    # Update progress even on error (non-blocking)
+                    # 即使出错也更新进度，且不阻塞其他任务。
                     async with progress_lock:
                         completed_count += 1
                         if (
@@ -997,7 +1002,7 @@ class ProcessorMixin:
                     )
                     return None
 
-        # Process all items concurrently with correct processors
+        # 所有多模态块并发生成描述；单个失败会在 gather 后被过滤。
         tasks = [
             asyncio.create_task(
                 process_single_item_with_correct_processor(item, i, file_path)
@@ -1007,7 +1012,7 @@ class ProcessorMixin:
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Filter successful results
+        # 只保留成功生成描述的数据，失败项已记录日志，不阻塞整篇文档。
         multimodal_data_list = []
         for result in results:
             if isinstance(result, Exception):
@@ -1024,38 +1029,38 @@ class ProcessorMixin:
             f"Generated descriptions for {len(multimodal_data_list)}/{len(multimodal_items)} multimodal items using correct processors"
         )
 
-        # Stage 2: Convert to LightRAG chunks format
+        # 阶段 2：转换成 LightRAG 标准 chunk 结构，后续索引/图谱接口可直接复用。
         lightrag_chunks = self._convert_to_lightrag_chunks_type_aware(
             multimodal_data_list, file_path, doc_id
         )
 
-        # Stage 3: Store chunks to LightRAG storage
+        # 阶段 3：写入文本 chunk 存储和 chunk 向量库。
         await self._store_chunks_to_lightrag_storage_type_aware(lightrag_chunks)
 
-        # Stage 3.5: Store multimodal main entities to entities_vdb and full_entities
+        # 阶段 3.5：先写入每个多模态块的主实体，保证检索能命中模态描述本身。
         await self._store_multimodal_main_entities(
             multimodal_data_list, lightrag_chunks, file_path, doc_id
         )
 
-        # Track chunk IDs for doc_status update
+        # 跟踪 chunk_id，用于更新 doc_status。
         chunk_ids = list(lightrag_chunks.keys())
 
-        # Stage 4: Use LightRAG's batch entity relation extraction
+        # 阶段 4：调用 LightRAG 的批量实体/关系抽取，补充正文式知识图谱边。
         chunk_results = await self._batch_extract_entities_lightrag_style_type_aware(
             lightrag_chunks
         )
 
-        # Stage 5: Add belongs_to relations (multimodal-specific)
+        # 阶段 5：补充多模态块特有的 belongs_to 关系，连接 chunk 与主实体。
         enhanced_chunk_results = await self._batch_add_belongs_to_relations_type_aware(
             chunk_results, multimodal_data_list
         )
 
-        # Stage 6: Use LightRAG's batch merge
+        # 阶段 6：把抽取结果合并进 LightRAG 图谱存储。
         await self._batch_merge_lightrag_style_type_aware(
             enhanced_chunk_results, file_path, doc_id
         )
 
-        # Stage 7: Update doc_status with integrated chunks_list
+        # 阶段 7：更新 doc_status 的 chunks_list，让文档状态包含新增多模态 chunk。
         await self._update_doc_status_with_chunks_type_aware(doc_id, chunk_ids)
 
     def _convert_to_lightrag_chunks_type_aware(
@@ -1072,21 +1077,21 @@ class ProcessorMixin:
             content_type = data["content_type"]
             original_item = data["original_item"]
 
-            # Apply the appropriate chunk template based on content type
+            # 根据内容类型应用对应的 chunk 模板。
             formatted_chunk_content = self._apply_chunk_template(
                 content_type, original_item, description
             )
 
-            # Generate chunk_id
+            # 生成 chunk_id。
             chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
 
-            # Calculate tokens
+            # 计算 token 数。
             tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
 
-            # Use full path or basename based on config
+            # 根据配置使用完整路径或文件名。
             file_ref = self._get_file_reference(file_path)
 
-            # Build LightRAG standard chunk format
+            # 构建 LightRAG 标准 chunk 格式。
             chunks[chunk_id] = {
                 "content": formatted_chunk_content,  # Now uses the templated content
                 "tokens": tokens,
@@ -1094,7 +1099,7 @@ class ProcessorMixin:
                 "chunk_order_index": chunk_order_index,
                 "file_path": file_ref,
                 "llm_cache_list": [],  # LightRAG will populate this field
-                # Multimodal-specific metadata
+                # 多模态专用元数据。
                 "is_multimodal": True,
                 "modal_entity_name": entity_info["entity_name"],
                 "original_type": data["content_type"],
@@ -1191,7 +1196,7 @@ class ProcessorMixin:
             self.logger.warning(
                 f"Error applying chunk template for {content_type}: {e}"
             )
-            # Fallback to just the description if template fails
+            # 模板失败时回退为仅使用描述文本。
             return description
 
     async def _store_chunks_to_lightrag_storage_type_aware(
@@ -1199,10 +1204,10 @@ class ProcessorMixin:
     ):
         """Store chunks to storage"""
         try:
-            # Store in text_chunks storage (required for extract_entities)
+            # 写入 text_chunks 存储，extract_entities 需要该数据。
             await self.lightrag.text_chunks.upsert(chunks)
 
-            # Store in chunks vector database for retrieval
+            # 写入 chunk 向量库以支持检索。
             await self.lightrag.chunks_vdb.upsert(chunks)
 
             self.logger.debug(f"Stored {len(chunks)} multimodal chunks to storage")
@@ -1231,10 +1236,10 @@ class ProcessorMixin:
         if not multimodal_data_list:
             return
 
-        # Create entities_vdb entries for all multimodal main entities
+        # 为所有多模态主实体创建 entities_vdb 条目。
         entities_to_store = {}
 
-        # Use full path or basename based on config
+        # 根据配置使用完整路径或文件名。
         file_ref = self._get_file_reference(file_path)
 
         for data in multimodal_data_list:
@@ -1244,18 +1249,18 @@ class ProcessorMixin:
             content_type = data["content_type"]
             original_item = data["original_item"]
 
-            # Apply the same chunk template to get the formatted content
+            # 应用相同 chunk 模板以获得格式化内容。
             formatted_chunk_content = self._apply_chunk_template(
                 content_type, original_item, description
             )
 
-            # Generate chunk_id using the formatted content (same as in _convert_to_lightrag_chunks)
+            # 使用格式化内容生成 chunk_id，与 _convert_to_lightrag_chunks 保持一致。
             chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
 
-            # Generate entity_id using LightRAG's standard format
+            # 使用 LightRAG 标准格式生成 entity_id。
             entity_id = compute_mdhash_id(entity_name, prefix="ent-")
 
-            # Create entity data in LightRAG format
+            # 创建 LightRAG 格式的实体数据。
             entity_data = {
                 "entity_name": entity_name,
                 "entity_type": entity_info.get("entity_type", content_type),
@@ -1268,11 +1273,11 @@ class ProcessorMixin:
 
         if entities_to_store:
             try:
-                # Store entities in knowledge graph
+                # 将实体写入知识图谱。
                 for entity_id, entity_data in entities_to_store.items():
                     entity_name = entity_data["entity_name"]
 
-                    # Create node data for knowledge graph
+                    # 创建知识图谱节点数据。
                     node_data = {
                         "entity_id": entity_name,
                         "entity_type": entity_data["entity_type"],
@@ -1282,16 +1287,16 @@ class ProcessorMixin:
                         "created_at": int(time.time()),
                     }
 
-                    # Store in knowledge graph
+                    # 写入知识图谱。
                     await self.lightrag.chunk_entity_relation_graph.upsert_node(
                         entity_name, node_data
                     )
 
-                # Store in entities_vdb
+                # 写入 entities_vdb。
                 await self.lightrag.entities_vdb.upsert(entities_to_store)
                 await self.lightrag.entities_vdb.index_done_callback()
 
-                # NEW: Store multimodal main entities in full_entities storage
+                # 新增：将多模态主实体写入 full_entities 存储。
                 if doc_id and self.lightrag.full_entities:
                     await self._store_multimodal_entities_to_full_entities(
                         entities_to_store, doc_id
@@ -1316,11 +1321,11 @@ class ProcessorMixin:
             doc_id: Document ID for grouping entities
         """
         try:
-            # Get current full_entities data for this document
+            # 获取当前文档的 full_entities 数据。
             current_doc_entities = await self.lightrag.full_entities.get_by_id(doc_id)
 
             if current_doc_entities is None:
-                # Create new document entry
+                # 创建新的文档条目。
                 entity_names = [
                     entity_data["entity_name"]
                     for entity_data in entities_to_store.values()
@@ -1331,8 +1336,7 @@ class ProcessorMixin:
                     "update_time": int(time.time()),
                 }
             else:
-                # Update existing document entry while preserving any existing
-                # metadata fields stored by the text pipeline.
+                # 更新已有文档条目，同时保留正文流水线写入的元数据字段。
                 existing_entity_names = list(
                     current_doc_entities.get("entity_names", [])
                 )
@@ -1351,7 +1355,7 @@ class ProcessorMixin:
                     "update_time": int(time.time()),
                 }
 
-            # Store updated data
+            # 写入更新后的数据。
             await self.lightrag.full_entities.upsert({doc_id: doc_entities_data})
             await self.lightrag.full_entities.index_done_callback()
 
@@ -1375,11 +1379,11 @@ class ProcessorMixin:
         )
         from lightrag.operate import extract_entities
 
-        # Get pipeline status (consistent with LightRAG)
+        # 获取 pipeline 状态，与 LightRAG 保持一致。
         pipeline_status = await get_namespace_data("pipeline_status")
         pipeline_status_lock = get_pipeline_status_lock()
 
-        # Directly use LightRAG's extract_entities
+        # 直接使用 LightRAG 的 extract_entities。
         chunk_results = await extract_entities(
             chunks=lightrag_chunks,
             global_config=self.lightrag.__dict__,
@@ -1398,7 +1402,7 @@ class ProcessorMixin:
         self, chunk_results: List[Tuple], multimodal_data_list: List[Dict[str, Any]]
     ) -> List[Tuple]:
         """Add belongs_to relations for multimodal entities"""
-        # Create mapping from chunk_id to modal_entity_name
+        # 创建 chunk_id 到 modal_entity_name 的映射。
         chunk_to_modal_entity = {}
         chunk_to_file_path = {}
 
@@ -1407,7 +1411,7 @@ class ProcessorMixin:
             content_type = data["content_type"]
             original_item = data["original_item"]
 
-            # Use the same template formatting as in _convert_to_lightrag_chunks_type_aware
+            # 使用与 _convert_to_lightrag_chunks_type_aware 相同的模板格式。
             formatted_chunk_content = self._apply_chunk_template(
                 content_type, original_item, description
             )
@@ -1420,7 +1424,7 @@ class ProcessorMixin:
         belongs_to_count = 0
 
         for maybe_nodes, maybe_edges in chunk_results:
-            # Find corresponding modal_entity_name for this chunk
+            # 查找当前 chunk 对应的 modal_entity_name。
             chunk_id = None
             for nodes_dict in maybe_nodes.values():
                 if nodes_dict:
@@ -1431,7 +1435,7 @@ class ProcessorMixin:
                 modal_entity_name = chunk_to_modal_entity[chunk_id]
                 file_path = chunk_to_file_path.get(chunk_id, "multimodal_content")
 
-                # Add belongs_to relations for all extracted entities
+                # 为所有抽取出的实体添加 belongs_to 关系。
                 for entity_name in maybe_nodes.keys():
                     if entity_name != modal_entity_name:  # Avoid self-relation
                         belongs_to_relation = {
@@ -1444,7 +1448,7 @@ class ProcessorMixin:
                             "file_path": file_path,
                         }
 
-                        # Add to maybe_edges
+                        # 添加到 maybe_edges。
                         edge_key = (entity_name, modal_entity_name)
                         if edge_key not in maybe_edges:
                             maybe_edges[edge_key] = []
@@ -1471,7 +1475,7 @@ class ProcessorMixin:
         pipeline_status = await get_namespace_data("pipeline_status")
         pipeline_status_lock = get_pipeline_status_lock()
 
-        # Use full path or basename based on config
+        # 根据配置使用完整路径或文件名。
         file_ref = self._get_file_reference(file_path)
 
         await merge_nodes_and_edges(
@@ -1500,18 +1504,18 @@ class ProcessorMixin:
     ):
         """Update document status with multimodal chunks"""
         try:
-            # Get current document status
+            # 获取当前文档状态。
             current_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
 
             if current_doc_status:
                 existing_chunks_list = current_doc_status.get("chunks_list", [])
                 existing_chunks_count = current_doc_status.get("chunks_count", 0)
 
-                # Add multimodal chunks to the standard chunks_list
+                # 将多模态 chunk 加入标准 chunks_list。
                 updated_chunks_list = existing_chunks_list + chunk_ids
                 updated_chunks_count = existing_chunks_count + len(chunk_ids)
 
-                # Update document status with integrated chunk list
+                # 用整合后的 chunk 列表更新文档状态。
                 await self.lightrag.doc_status.upsert(
                     {
                         doc_id: {
@@ -1523,7 +1527,7 @@ class ProcessorMixin:
                     }
                 )
 
-                # Ensure doc_status update is persisted to disk
+                # 确保 doc_status 更新持久化到磁盘。
                 await self.lightrag.doc_status.index_done_callback()
 
                 self.logger.info(
@@ -1553,9 +1557,8 @@ class ProcessorMixin:
                 try:
                     await self.lightrag.doc_status.upsert({doc_id: update_payload})
                 except Exception as exc:
-                    # Older LightRAG versions reject unknown doc_status fields such as
-                    # multimodal_processed. Fall back to a schema-compatible status-only
-                    # update so image-only and multimodal documents still complete.
+                    # 旧版 LightRAG 会拒绝 multimodal_processed 等未知 doc_status 字段。
+                    # 此时回退为兼容 schema 的纯状态更新，确保纯图片和多模态文档仍能完成。
                     self.logger.debug(
                         "Falling back to schema-compatible doc_status update for %s: %s",
                         doc_id,
@@ -1688,14 +1691,14 @@ class ProcessorMixin:
         file_name = file_name or self._get_file_reference(file_path)
 
         try:
-            # Ensure LightRAG is initialized
+            # 完整流程面向普通用户 API：初始化 -> 解析 -> 文本入库 -> 多模态入库 -> 更新状态。
             init_result = await self._ensure_lightrag_initialized()
             if not init_result or not init_result.get("success"):
                 raise RuntimeError(
                     f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
                 )
 
-            # Use config defaults if not provided
+            # 未提供参数时使用配置默认值。
             if output_dir is None:
                 output_dir = self.config.parser_output_dir
             if parse_method is None:
@@ -1705,22 +1708,20 @@ class ProcessorMixin:
 
             self.logger.info(f"Starting complete document processing: {file_path}")
 
-            # Step 1: Parse document
+            # 第一步：调用解析器得到 content_list，并生成或读取内容型 doc_id。
             content_list, content_based_doc_id = await self.parse_document(
                 file_path, output_dir, parse_method, display_stats, **kwargs
             )
 
-            # Use provided doc_id or fall back to content-based doc_id
+            # 调用方可指定 doc_id；未指定时使用解析内容生成的稳定 ID。
             if doc_id is None:
                 doc_id = content_based_doc_id
 
-            # Step 2: Separate text and multimodal content
+            # 第二步：把纯文本和图片/表格/公式等多模态块拆开，分别走不同入库路径。
             text_content, multimodal_items = separate_content(content_list)
 
-            # LightRAG creates the initial doc_status entry during text insertion.
-            # Pre-registering the same doc_id here makes LightRAG treat a fresh
-            # document insert as a duplicate, so only create the record up front
-            # for multimodal-only content that will not call ainsert().
+            # 注意：LightRAG 会在正文插入时创建 doc_status。若提前用同一 doc_id 注册，
+            # 新文档可能被判定为重复；因此仅在“纯多模态、无正文”的场景提前建状态。
             if not text_content.strip():
                 await self._upsert_doc_status(
                     doc_id,
@@ -1729,7 +1730,7 @@ class ProcessorMixin:
                     error_msg="",
                 )
 
-            # Step 2.5: Set content source for context extraction in multimodal processing
+            # 给多模态处理器设置完整 content_list，生成描述时可引用邻近正文上下文。
             if hasattr(self, "set_content_source_for_context") and multimodal_items:
                 self.logger.info(
                     "Setting content source for context-aware multimodal processing..."
@@ -1738,7 +1739,7 @@ class ProcessorMixin:
                     content_list, self.config.content_format
                 )
 
-            # Step 3: Insert pure text content with all parameters
+            # 第三步：先写入正文，让 LightRAG 建立文档、chunk 和基础索引。
             stage = "text_insert"
             if text_content.strip():
                 if callback_manager is not None:
@@ -1772,18 +1773,17 @@ class ProcessorMixin:
                         doc_id=doc_id,
                     )
             else:
-                # file_name was resolved before parsing so doc_status can be initialized early
+                # 变量 file_name 已在解析前解析好，因此 doc_status 可提前初始化。
                 pass
 
-            # Step 4: Process multimodal content (using specialized processors)
+            # 第四步：把多模态内容转为可检索文本描述、实体和图谱节点。
             stage = "multimodal"
             if multimodal_items:
                 await self._process_multimodal_content(
                     multimodal_items, file_name, doc_id
                 )
             else:
-                # If no multimodal content, mark multimodal processing as complete
-                # This ensures the document status properly reflects completion of all processing
+                # 没有多模态块时也标记完成，避免后续状态检查误以为还未处理。
                 await self._mark_multimodal_processing_complete(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, "
@@ -1849,7 +1849,8 @@ class ProcessorMixin:
             doc_id: Optional document ID, if not provided will be generated from content
             **kwargs: Additional parameters for parser (e.g., lang, device, start_page, end_page, formula, table, backend, source)
         """
-        # Use full path or basename based on config
+        # 这个 LightRAG 专用入口会维护 pipeline_status，防止后台扫描与当前写入互相干扰。
+        # 引用路径仍遵循 use_full_path 配置。
         file_name = self._get_file_reference(file_path)
         doc_pre_id = f"doc-pre-{file_name}"
         pipeline_status = None
@@ -1900,7 +1901,7 @@ class ProcessorMixin:
             self.config.parser = parser
 
         try:
-            # Ensure LightRAG is initialized before accessing its storages
+            # 只有 LightRAG 初始化成功后，doc_status 和 pipeline_status 才可安全访问。
             result = await self._ensure_lightrag_initialized()
             if not result or not result.get("success"):
                 error_msg = (result or {}).get("error", "unknown error")
@@ -1911,7 +1912,7 @@ class ProcessorMixin:
                 await mark_initialization_failed(str(error_msg))
                 return False
 
-            # Use config defaults if not provided
+            # 未提供参数时使用配置默认值。
             if output_dir is None:
                 output_dir = self.config.parser_output_dir
             if parse_method is None:
@@ -1921,7 +1922,7 @@ class ProcessorMixin:
 
             self.logger.info(f"Starting complete document processing: {file_path}")
 
-            # Initialize doc status
+            # 初始化文档状态。
             current_doc_status = await self.lightrag.doc_status.get_by_id(doc_pre_id)
             if not current_doc_status:
                 await self.lightrag.doc_status.upsert(
@@ -1952,7 +1953,7 @@ class ProcessorMixin:
             pipeline_status = await get_namespace_data("pipeline_status")
             pipeline_status_lock = get_pipeline_status_lock()
 
-            # Set processing status
+            # 处理期间暂停自动扫描，避免 LightRAG 后台扫描和当前写入相互干扰。
             async with pipeline_status_lock:
                 pipeline_status.update({"scan_disabled": True})
                 pipeline_status["history_messages"].append("Now is not allowed to scan")
@@ -1971,7 +1972,7 @@ class ProcessorMixin:
             content_based_doc_id = ""
 
             try:
-                # Step 1: Parse document
+                # 第一步：解析文档；解析异常会写回 doc_status 并提前结束。
                 content_list, content_based_doc_id = await self.parse_document(
                     file_path, output_dir, parse_method, display_stats, **kwargs
                 )
@@ -2006,7 +2007,7 @@ class ProcessorMixin:
                 self.logger.info(f"Error processing document {file_path}: {str(e)}")
                 return False
 
-            # Use provided doc_id or fall back to content-based doc_id
+            # 调用方可指定 doc_id；未指定时使用内容签名生成的稳定 ID。
             if doc_id is None:
                 doc_id = content_based_doc_id
 
@@ -2018,10 +2019,10 @@ class ProcessorMixin:
                 error_msg="",
             )
 
-            # Step 2: Separate text and multimodal content
+            # 第二步：拆分正文和多模态块，正文入库时可携带 multimodal_content 元数据。
             text_content, multimodal_items = separate_content(content_list)
 
-            # Step 2.5: Set content source for context extraction in multimodal processing
+            # 给多模态处理器设置完整 content_list，生成描述时可引用邻近正文上下文。
             if hasattr(self, "set_content_source_for_context") and multimodal_items:
                 self.logger.info(
                     "Setting content source for context-aware multimodal processing..."
@@ -2030,7 +2031,7 @@ class ProcessorMixin:
                     content_list, self.config.content_format
                 )
 
-            # Step 3: Insert pure text content and multimodal content with all parameters
+            # 第三步：通过兼容包装调用 LightRAG ainsert，支持新旧 LightRAG 参数签名。
             if text_content.strip():
                 await insert_text_content_with_multimodal_content(
                     self.lightrag,
@@ -2050,7 +2051,7 @@ class ProcessorMixin:
             self.logger.error(f"Error processing document {file_path}: {str(e)}")
             self.logger.debug("Exception details:", exc_info=True)
 
-            # Update doc status to Failed
+            # 将文档状态更新为失败。
             await self.lightrag.doc_status.upsert(
                 {
                     doc_pre_id: {
@@ -2062,7 +2063,7 @@ class ProcessorMixin:
             )
             await self.lightrag.doc_status.index_done_callback()
 
-            # Update pipeline status
+            # 失败时恢复扫描开关，并把错误同步到 pipeline_status。
             if pipeline_status_lock and pipeline_status:
                 try:
                     async with pipeline_status_lock:
@@ -2138,14 +2139,15 @@ class ProcessorMixin:
         callback_manager = getattr(self, "callback_manager", None)
         doc_start_time = time.time()
 
-        # Ensure LightRAG is initialized
+        # 直接插入入口用于外部解析器或测试：调用方已提供 content_list，因此跳过 parse_document。
+        # 仍然需要先初始化 LightRAG，后续才能写入文本和多模态索引。
         init_result = await self._ensure_lightrag_initialized()
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
             )
 
-        # Use config defaults if not provided
+        # 未提供参数时使用配置默认值。
         if display_stats is None:
             display_stats = self.config.display_content_stats
 
@@ -2153,18 +2155,18 @@ class ProcessorMixin:
             f"Starting direct content list insertion for: {file_path} ({len(content_list)} items)"
         )
 
-        # Generate doc_id based on content if not provided
+        # 未指定 doc_id 时，沿用内容签名生成策略，保证与 parse_document 路径一致。
         if doc_id is None:
             doc_id = self._generate_content_based_doc_id(content_list)
 
         file_ref = self._get_file_reference(file_path)
 
-        # Display content statistics if requested
+        # 按需显示内容统计。
         if display_stats:
             self.logger.info("\nContent Information:")
             self.logger.info(f"* Total blocks in content_list: {len(content_list)}")
 
-            # Count elements by type
+            # 按类型统计内容块数量。
             block_types: Dict[str, int] = {}
             for block in content_list:
                 if isinstance(block, dict):
@@ -2176,13 +2178,11 @@ class ProcessorMixin:
             for block_type, count in block_types.items():
                 self.logger.info(f"  - {block_type}: {count}")
 
-        # Step 1: Separate text and multimodal content
+        # 第一步：复用统一拆分逻辑，保证直接插入和文件解析后的入库行为一致。
         text_content, multimodal_items = separate_content(content_list)
 
-        # LightRAG creates the initial doc_status entry during text insertion.
-        # Pre-registering the same doc_id here makes LightRAG treat a fresh
-        # content-list insert as a duplicate, so only create the record up front
-        # for multimodal-only content that will not call ainsert().
+        # 注意：LightRAG 会在正文插入时创建 doc_status。若提前用同一 doc_id 注册，
+        # 新内容可能被判定为重复；因此仅在“纯多模态、无正文”的场景提前建状态。
         if not text_content.strip():
             await self._upsert_doc_status(
                 doc_id,
@@ -2191,7 +2191,7 @@ class ProcessorMixin:
                 error_msg="",
             )
 
-        # Step 1.5: Set content source for context extraction in multimodal processing
+        # 给多模态处理器设置完整 content_list，生成描述时可引用邻近正文上下文。
         if hasattr(self, "set_content_source_for_context") and multimodal_items:
             self.logger.info(
                 "Setting content source for context-aware multimodal processing..."
@@ -2200,7 +2200,7 @@ class ProcessorMixin:
                 content_list, self.config.content_format
             )
 
-        # Step 2: Insert pure text content with all parameters
+        # 第二步：写入正文并让 LightRAG 创建基础检索索引。
         if text_content.strip():
             if callback_manager is not None:
                 callback_manager.dispatch(
@@ -2233,15 +2233,14 @@ class ProcessorMixin:
                     doc_id=doc_id,
                 )
         else:
-            # file_ref was resolved before insertion so doc_status can be initialized early
+            # 变量 file_ref 已在插入前解析好，因此 doc_status 可提前初始化。
             pass
 
-        # Step 3: Process multimodal content (using specialized processors)
+        # 第三步：写入多模态描述、实体和图谱关系；没有多模态时直接标记完成。
         if multimodal_items:
             await self._process_multimodal_content(multimodal_items, file_ref, doc_id)
         else:
-            # If no multimodal content, mark multimodal processing as complete
-            # This ensures the document status properly reflects completion of all processing
+            # 没有多模态块时也标记完成，避免状态检查误以为还在等待多模态阶段。
             await self._mark_multimodal_processing_complete(doc_id)
             self.logger.debug(
                 f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"

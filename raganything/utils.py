@@ -4,6 +4,9 @@ Utility functions for RAGAnything
 Contains helper functions for content separation, text insertion, and other utilities
 """
 
+# 中文导读：这里放跨模块复用的小工具，主要处理 content_list 字段兼容、
+# 文本/多模态拆分、图片安全校验，以及对 LightRAG 插入接口的兼容包装。
+
 from __future__ import annotations
 
 import base64
@@ -15,6 +18,7 @@ from lightrag.utils import logger
 
 def normalize_caption_list(value: Any) -> List[str]:
     """Return captions and footnotes as a clean list of strings."""
+    # 解析器可能返回 None、字符串或字符串列表；统一成去空白后的 list[str]。
     if value is None:
         return []
     if isinstance(value, list):
@@ -26,6 +30,7 @@ def normalize_caption_list(value: Any) -> List[str]:
 
 def get_table_body(item: Dict[str, Any]) -> Any:
     """Read table content across common content-list alias fields."""
+    # 不同解析器对表格正文命名不同，按 MinerU -> 通用别名 -> text 的优先级读取。
     if item.get("table_body") not in (None, ""):
         return item.get("table_body")
     if item.get("table_data") not in (None, ""):
@@ -47,6 +52,7 @@ def format_table_body(table_body: Any) -> str:
         if not table_body:
             return ""
         if all(isinstance(row, (list, tuple)) for row in table_body):
+            # 将 list-of-lists 渲染为 Markdown 表格，LLM 比读 Python repr 更容易理解结构。
             rendered_rows = [
                 "| " + " | ".join(str(cell) for cell in row) + " |"
                 for row in table_body
@@ -74,6 +80,7 @@ def get_equation_text_and_format(item: Dict[str, Any]) -> Tuple[str, str]:
     equation = str(item.get("equation", "") or "").strip()
     equation_format = str(item.get("text_format", "") or "").strip()
 
+    # 优先保留解析器明确给出的 text；没有时再回退到 latex/equation 别名。
     if text:
         equation_text = text
     elif latex:
@@ -106,6 +113,7 @@ def extract_section_path_from_content_list(
     except (TypeError, ValueError):
         return ""
 
+    # 变量 heading_chain 始终保存当前路径上各级标题，遇到同级/上级标题时弹出旧分支。
     heading_chain: List[Tuple[int, str]] = []
 
     for item in content_list[:limit]:
@@ -181,6 +189,7 @@ def separate_content(
     Returns:
         (text_content, multimodal_items): Pure text content and multimodal items list
     """
+    # 文本内容合并后交给 LightRAG 正文入库；多模态块保留原结构交给专用处理器。
     text_parts = []
     multimodal_items = []
 
@@ -188,15 +197,16 @@ def separate_content(
         content_type = item.get("type", "text")
 
         if content_type == "text":
-            # Text content
+            # 纯文本块只取 text 字段，空白内容直接跳过。
             text = item.get("text", "")
             if text.strip():
                 text_parts.append(text)
         else:
-            # Multimodal content (image, table, equation, etc.)
+            # 多模态块保留原字段，并补充在 content_list 中的位置，供上下文提取使用。
             multimodal_item = dict(item)
             multimodal_item.setdefault("_content_list_index", index)
             if content_type == "image":
+                # 图片额外记录章节路径和邻近正文，视觉模型生成描述时会用到。
                 multimodal_item.setdefault(
                     "_section_path",
                     extract_section_path_from_content_list(content_list, index),
@@ -207,14 +217,14 @@ def separate_content(
                 )
             multimodal_items.append(multimodal_item)
 
-    # Merge all text content
+    # 用空行拼接正文块，保留段落边界，利于后续切 chunk。
     text_content = "\n\n".join(text_parts)
 
     logger.info("Content separation complete:")
     logger.info(f"  - Text content length: {len(text_content)} characters")
     logger.info(f"  - Multimodal items count: {len(multimodal_items)}")
 
-    # Count multimodal types
+    # 统计各类多模态数量，方便用户从日志判断解析结果是否符合预期。
     modal_types = {}
     for item in multimodal_items:
         modal_type = item.get("type", "unknown")
@@ -263,7 +273,7 @@ def validate_image_file(image_path: str, max_size_mb: int = 50) -> bool:
         logger.debug(f"Resolved path object: {path}")
         logger.debug(f"Path exists check: {path.exists()}")
 
-        # Check if file exists and is not a symlink (for security)
+        # 安全校验：文件必须存在且不能是符号链接，避免间接读取非预期路径。
         if not path.exists():
             logger.warning(f"Image file not found: {image_path}")
             return False
@@ -272,7 +282,7 @@ def validate_image_file(image_path: str, max_size_mb: int = 50) -> bool:
             logger.warning(f"Blocking symlink for security: {image_path}")
             return False
 
-        # Check file extension
+        # 先用扩展名做轻量过滤，阻止明显不是图片的文件进入编码流程。
         image_extensions = [
             ".jpg",
             ".jpeg",
@@ -294,7 +304,7 @@ def validate_image_file(image_path: str, max_size_mb: int = 50) -> bool:
             logger.warning(f"File does not appear to be an image: {image_path}")
             return False
 
-        # Check file size
+        # 限制图片大小，避免把超大文件编码进 prompt 或耗尽内存。
         file_size = path.stat().st_size
         max_size = max_size_mb * 1024 * 1024
         logger.debug(
@@ -336,7 +346,7 @@ async def insert_text_content(
     """
     logger.info("Starting text content insertion into LightRAG...")
 
-    # Use LightRAG's insert method with all parameters
+    # 纯文本插入直接委托 LightRAG，由它负责切 chunk、向量化和状态更新。
     await lightrag.ainsert(
         input=input,
         file_paths=file_paths,
@@ -375,6 +385,7 @@ async def insert_text_content_with_multimodal_content(
     """
     logger.info("Starting text content insertion into LightRAG...")
 
+    # 先构造基础 ainsert 参数；可选参数会根据 LightRAG 版本能力动态加入。
     insert_kwargs = {
         "input": input,
         "file_paths": file_paths,
@@ -384,6 +395,7 @@ async def insert_text_content_with_multimodal_content(
     }
 
     try:
+        # 通过函数签名判断当前 LightRAG 是否支持 multimodal_content/scheme_name。
         insert_signature = inspect.signature(lightrag.ainsert)
         supported_params = insert_signature.parameters
         accepts_any_kwargs = any(
@@ -399,6 +411,7 @@ async def insert_text_content_with_multimodal_content(
     ):
         insert_kwargs["multimodal_content"] = multimodal_content
     elif multimodal_content is not None:
+        # 老版本 LightRAG 不支持该参数时，退回文本插入，至少保证 doc_status 能创建。
         logger.warning(
             "LightRAG ainsert() does not accept multimodal_content; "
             "retrying with text-only insertion so doc_status is still created"
@@ -430,7 +443,7 @@ def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str):
     Returns:
         Corresponding processor instance
     """
-    # Direct mapping to corresponding processor
+    # 直接映射到专用处理器；未知类型统一走 generic 兜底。
     if content_type == "image":
         return modal_processors.get("image")
     elif content_type == "table":
@@ -438,7 +451,7 @@ def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str):
     elif content_type == "equation":
         return modal_processors.get("equation")
     else:
-        # For other types, use generic processor
+        # 其他类型使用 generic 处理器。
         return modal_processors.get("generic")
 
 

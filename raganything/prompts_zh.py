@@ -13,7 +13,7 @@ from typing import Any
 
 PROMPTS_ZH: dict[str, Any] = {}
 
-# System prompts for different analysis types
+# 不同分析类型的系统提示词
 PROMPTS_ZH["IMAGE_ANALYSIS_SYSTEM"] = (
     "你是一位专业的图像分析专家。请提供详细、准确的描述。"
 )
@@ -26,7 +26,7 @@ PROMPTS_ZH["TABLE_ANALYSIS_SYSTEM"] = (
 PROMPTS_ZH["EQUATION_ANALYSIS_SYSTEM"] = "你是一位数学专家。请提供详细的数学分析。"
 PROMPTS_ZH["GENERIC_ANALYSIS_SYSTEM"] = "你是一位专注于{content_type}内容的专业分析师。"
 
-# Image analysis prompt template
+# 图片分析提示词模板
 PROMPTS_ZH["vision_prompt"] = """请详细分析这张图片，并以以下JSON结构提供回答：
 
 {{
@@ -54,7 +54,7 @@ PROMPTS_ZH["vision_prompt"] = """请详细分析这张图片，并以以下JSON�
 请专注于提供准确、详细的视觉分析，以便于知识检索。
 请生成语义化的 entity_name；不要返回文件名或图号（例如 figure_30_1），除非它们就是正式标题。"""
 
-# Image analysis prompt with context support
+# 支持上下文的图片分析提示词
 PROMPTS_ZH[
     "vision_prompt_with_context"
 ] = """请结合上下文详细分析这张图片，并以以下JSON结构提供回答：
@@ -90,7 +90,7 @@ PROMPTS_ZH[
 请专注于提供融合上下文的准确、详细的视觉分析，以便于知识检索。
 请生成语义化的 entity_name；不要返回文件名或图号（例如 figure_30_1），除非它们就是正式标题。"""
 
-# Image analysis prompt with text fallback
+# 带文本兜底的图片分析提示词
 PROMPTS_ZH["text_prompt"] = """根据以下图片信息提供分析：
 
 图片路径：{image_path}
@@ -99,7 +99,7 @@ PROMPTS_ZH["text_prompt"] = """根据以下图片信息提供分析：
 
 {vision_prompt}"""
 
-# Table analysis prompt template
+# 表格分析提示词模板
 PROMPTS_ZH["table_prompt"] = """请分析此表格内容，并以以下JSON结构提供回答：
 
 {{
@@ -126,7 +126,7 @@ PROMPTS_ZH["table_prompt"] = """请分析此表格内容，并以以下JSON结�
 
 请专注于从表格数据中提取有意义的洞察和关系。"""
 
-# Table analysis prompt with context support
+# 支持上下文的表格分析提示词
 PROMPTS_ZH[
     "table_prompt_with_context"
 ] = """请结合上下文分析此表格内容，并以以下JSON结构提供回答：
@@ -159,7 +159,7 @@ PROMPTS_ZH[
 
 请专注于在上下文背景下从表格数据中提取有意义的洞察和关系。"""
 
-# Equation analysis prompt template
+# 公式分析提示词模板
 PROMPTS_ZH["equation_prompt"] = """请分析此数学公式，并以以下JSON结构提供回答：
 
 {{
@@ -185,7 +185,7 @@ PROMPTS_ZH["equation_prompt"] = """请分析此数学公式，并以以下JSON�
 
 请专注于提供数学洞察和解释公式的重要性。"""
 
-# Equation analysis prompt with context support
+# 支持上下文的公式分析提示词
 PROMPTS_ZH[
     "equation_prompt_with_context"
 ] = """请结合上下文分析此数学公式，并以以下JSON结构提供回答：
@@ -217,7 +217,7 @@ PROMPTS_ZH[
 
 请专注于在更广泛的上下文中提供数学洞察和解释公式的重要性。"""
 
-# Generic content analysis prompt template
+# 通用内容分析提示词模板
 PROMPTS_ZH["generic_prompt"] = """请分析此{content_type}内容，并以以下JSON结构提供回答：
 
 {{
@@ -239,7 +239,7 @@ PROMPTS_ZH["generic_prompt"] = """请分析此{content_type}内容，并以以�
 
 请专注于提取对知识检索有用的有意义信息。"""
 
-# Generic content analysis prompt with context support
+# 支持上下文的通用内容分析提示词
 PROMPTS_ZH[
     "generic_prompt_with_context"
 ] = """请结合上下文分析此{content_type}内容，并以以下JSON结构提供回答：
@@ -267,7 +267,7 @@ PROMPTS_ZH[
 
 请专注于提取对知识检索有用的信息，并理解内容在更广泛上下文中的作用。"""
 
-# Modal chunk templates
+# 多模态 chunk 模板
 PROMPTS_ZH["image_chunk"] = """
 图片内容分析：
 - 章节路径：{section_path}
@@ -297,7 +297,7 @@ PROMPTS_ZH["generic_chunk"] = """{content_type}内容分析：
 
 分析：{enhanced_caption}"""
 
-# Query-related prompts
+# 查询相关提示词
 PROMPTS_ZH["QUERY_IMAGE_DESCRIPTION"] = (
     "请简要描述这张图片的主要内容、关键元素和重要信息。"
 )

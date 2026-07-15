@@ -9,6 +9,9 @@ Includes:
 - GenericModalProcessor: Processor for other modal content
 """
 
+# 中文导读：这个模块把图片、表格、公式等非纯文本内容转换为可检索的文本 chunk、
+# 主实体和知识图谱关系；每个专用处理器负责一种模态的提示词、解析和兜底逻辑。
+
 import re
 import json
 import time
@@ -26,7 +29,7 @@ from dataclasses import asdict
 from lightrag.kg.shared_storage import get_namespace_data, get_pipeline_status_lock
 from lightrag.operate import extract_entities, merge_nodes_and_edges
 
-# Import prompt templates
+# 导入提示词模板。
 from raganything.prompt import PROMPTS
 from raganything.utils import (
     format_table_body,
@@ -49,6 +52,7 @@ class ContextConfig:
 
     def __post_init__(self):
         if self.filter_content_types is None:
+            # 默认只拿正文文本作为上下文，避免把当前多模态块重复塞回提示词。
             self.filter_content_types = ["text"]
 
 
@@ -85,7 +89,7 @@ class ContextExtractor:
             return ""
 
         try:
-            # Use format hint if provided, otherwise auto-detect
+            # 优先使用调用方传入的格式提示；没有提示时按数据结构自动判断。
             if content_format == "minerU" and isinstance(content_source, list):
                 return self._extract_from_content_list(
                     content_source, current_item_info
@@ -95,7 +99,7 @@ class ContextExtractor:
             elif content_format == "text" and isinstance(content_source, str):
                 return self._extract_from_text_source(content_source, current_item_info)
             else:
-                # Auto-detect content source format
+                # 自动识别内容源格式。
                 if isinstance(content_source, list):
                     return self._extract_from_content_list(
                         content_source, current_item_info
@@ -151,6 +155,7 @@ class ContextExtractor:
         current_page = current_item_info.get("page_idx", 0)
         window_size = self.config.context_window
 
+        # 按 page 模式取当前页前后 window_size 页的文本，适合 PDF/Office 解析结果。
         start_page = max(0, current_page - window_size)
         end_page = current_page + window_size + 1
 
@@ -160,14 +165,14 @@ class ContextExtractor:
             item_page = item.get("page_idx", 0)
             item_type = item.get("type", "")
 
-            # Check if item is within context window and matches filter criteria
+            # 只保留窗口内且类型允许的内容，避免上下文过长或混入无关模态。
             if (
                 start_page <= item_page < end_page
                 and item_type in self.config.filter_content_types
             ):
                 text_content = self._extract_text_from_item(item)
                 if text_content and text_content.strip():
-                    # Add page marker for better context understanding
+                    # 添加页码标记，帮助模型理解上下文位置。
                     if item_page != current_page:
                         context_texts.append(f"[Page {item_page}] {text_content}")
                     else:
@@ -191,6 +196,7 @@ class ContextExtractor:
         current_index = current_item_info.get("index", 0)
         window_size = self.config.context_window
 
+        # 按 chunk 模式根据 content_list 索引取邻近块，适合没有可靠页码的输入。
         start_idx = max(0, current_index - window_size)
         end_idx = min(len(content_list), current_index + window_size + 1)
 
@@ -224,7 +230,7 @@ class ContextExtractor:
             text = item.get("text", "")
             text_level = item.get("text_level", 0)
 
-            # Add header indication for structured content·
+            # 为结构化内容添加标题层级标记。
             if self.config.include_headers and text_level > 0:
                 return f"{'#' * text_level} {text}"
             return text
@@ -253,13 +259,13 @@ class ContextExtractor:
         Returns:
             Extracted context text
         """
-        # Handle different dictionary structures
+        # 处理不同的字典结构。
         if "content" in dict_source:
             context = str(dict_source["content"])
         elif "text" in dict_source:
             context = str(dict_source["text"])
         else:
-            # Try to extract any string values
+            # 尝试提取所有字符串值。
             text_parts = []
             for value in dict_source.values():
                 if isinstance(value, str):
@@ -323,17 +329,17 @@ class ContextExtractor:
         if not context:
             return ""
 
-        # Use tokenizer if available for accurate token counting
+        # 有 tokenizer 时按 token 截断，尽量贴近模型真实上下文预算。
         if self.tokenizer:
             tokens = self.tokenizer.encode(context)
             if len(tokens) <= self.config.max_context_tokens:
                 return context
 
-            # Truncate to max tokens and decode back to text
+            # 截断到最大 token 数后再解码回文本。
             truncated_tokens = tokens[: self.config.max_context_tokens]
             truncated_text = self.tokenizer.decode(truncated_tokens)
 
-            # Try to end at a sentence boundary
+            # 截断时尽量停在句号或换行处，减少提示词尾部被硬切断的噪声。
             last_period = truncated_text.rfind(".")
             last_newline = truncated_text.rfind("\n")
 
@@ -344,14 +350,14 @@ class ContextExtractor:
             else:
                 return truncated_text + "..."
         else:
-            # Fallback to character-based truncation if no tokenizer
+            # 没有 tokenizer 时退回字符截断，保证函数始终可用。
             if len(context) <= self.config.max_context_tokens:
                 return context
 
-            # Simple truncation - fallback when no tokenizer available
+            # 无 tokenizer 时执行简单字符截断作为兜底。
             truncated = context[: self.config.max_context_tokens]
 
-            # Try to end at a sentence boundary
+            # 尽量在句子边界处结束。
             last_period = truncated.rfind(".")
             last_newline = truncated.rfind("\n")
 
@@ -382,30 +388,30 @@ class BaseModalProcessor:
         self.lightrag = lightrag
         self.modal_caption_func = modal_caption_func
 
-        # Use LightRAG's storage instances
+        # 多模态 chunk 最终写入 LightRAG 的同一套 chunk/vector/graph 存储。
         self.text_chunks_db = lightrag.text_chunks
         self.chunks_vdb = lightrag.chunks_vdb
         self.entities_vdb = lightrag.entities_vdb
         self.relationships_vdb = lightrag.relationships_vdb
         self.knowledge_graph_inst = lightrag.chunk_entity_relation_graph
 
-        # Use LightRAG's configuration and functions
+        # 复用 LightRAG 的模型、缓存和 tokenizer，保证文本与多模态处理口径一致。
         self.embedding_func = lightrag.embedding_func
         self.llm_model_func = lightrag.llm_model_func
         self.global_config = asdict(lightrag)
         self.hashing_kv = lightrag.llm_response_cache
         self.tokenizer = lightrag.tokenizer
 
-        # Initialize context extractor with tokenizer if not provided
+        # 上下文提取器没有 tokenizer 时，用 LightRAG 的 tokenizer 补齐。
         if context_extractor is None:
             self.context_extractor = ContextExtractor(tokenizer=self.tokenizer)
         else:
             self.context_extractor = context_extractor
-            # Update tokenizer if context_extractor doesn't have one
+            # 如果上下文提取器没有 tokenizer，则补上当前 tokenizer。
             if self.context_extractor.tokenizer is None:
                 self.context_extractor.tokenizer = self.tokenizer
 
-        # Content source for context extraction
+        # 处理一篇文档前由 RAGAnything 设置 content_source，用于提取邻近文本。
         self.content_source = None
         self.content_format = "auto"
 
@@ -465,7 +471,7 @@ class BaseModalProcessor:
         Returns:
             Tuple of (description, entity_info)
         """
-        # Subclasses must implement this method
+        # 子类必须实现该方法。
         raise NotImplementedError("Subclasses must implement this method")
 
     async def _create_entity_and_chunk(
@@ -478,11 +484,11 @@ class BaseModalProcessor:
         chunk_order_index: int = 0,
     ) -> Tuple[str, Dict[str, Any]]:
         """Create entity and text chunk"""
-        # Create chunk
+        # 先把多模态描述组织成普通文本 chunk，使其能进入 LightRAG 的检索链路。
         chunk_id = compute_mdhash_id(str(modal_chunk), prefix="chunk-")
         tokens = len(self.tokenizer.encode(modal_chunk))
 
-        # Use provided doc_id or generate one from chunk_id for backward compatibility
+        # 新流程使用文档 doc_id；旧调用没有 doc_id 时用 chunk_id 兼容历史行为。
         actual_doc_id = doc_id if doc_id else chunk_id
 
         chunk_data = {
@@ -493,10 +499,10 @@ class BaseModalProcessor:
             "file_path": file_path,
         }
 
-        # Store chunk
+        # 写入原始 chunk 存储，供 doc_status 和后续图谱合并引用。
         await self.text_chunks_db.upsert({chunk_id: chunk_data})
 
-        # Store chunk in vector database for retrieval
+        # 同步写入 chunk 向量库，使多模态描述可以被语义检索命中。
         chunk_vdb_data = {
             chunk_id: {
                 "content": modal_chunk,
@@ -508,7 +514,7 @@ class BaseModalProcessor:
         }
         await self.chunks_vdb.upsert(chunk_vdb_data)
 
-        # Create entity node
+        # 为多模态块创建一个主实体节点，图谱中用它承载该图片/表格/公式的摘要。
         node_data = {
             "entity_id": entity_info["entity_name"],
             "entity_type": entity_info["entity_type"],
@@ -522,7 +528,7 @@ class BaseModalProcessor:
             entity_info["entity_name"], node_data
         )
 
-        # Insert entity into vector database
+        # 主实体也写入实体向量库，支持按实体名或描述检索。
         entity_vdb_data = {
             compute_mdhash_id(entity_info["entity_name"], prefix="ent-"): {
                 "entity_name": entity_info["entity_name"],
@@ -534,7 +540,7 @@ class BaseModalProcessor:
         }
         await self.entities_vdb.upsert(entity_vdb_data)
 
-        # Process entity and relationship extraction
+        # 再对 chunk 文本做实体/关系抽取，把模态描述融入通用知识图谱。
         chunk_results = await self._process_chunk_for_extraction(
             chunk_id, entity_info["entity_name"], batch_mode
         )
@@ -577,27 +583,27 @@ class BaseModalProcessor:
     def _robust_json_parse(self, response: str) -> dict:
         """Robust JSON parsing with multiple fallback strategies"""
 
-        # Strategy 1: Try direct parsing first
+        # 策略 1：先尝试直接解析模型输出中的 JSON 候选片段。
         for json_candidate in self._extract_all_json_candidates(response):
             result = self._try_parse_json(json_candidate)
             if result:
                 return result
 
-        # Strategy 2: Try with basic cleanup
+        # 策略 2：做基础清洗后再解析，兼容多余 Markdown/换行等格式噪声。
         for json_candidate in self._extract_all_json_candidates(response):
             cleaned = self._basic_json_cleanup(json_candidate)
             result = self._try_parse_json(cleaned)
             if result:
                 return result
 
-        # Strategy 3: Try progressive quote fixing
+        # 策略 3：渐进修复引号问题，兜住模型偶尔输出的非严格 JSON。
         for json_candidate in self._extract_all_json_candidates(response):
             fixed = self._progressive_quote_fix(json_candidate)
             result = self._try_parse_json(fixed)
             if result:
                 return result
 
-        # Strategy 4: Fallback to regex field extraction
+        # 策略 4：回退到正则字段提取。
         return self._extract_fields_with_regex(response)
 
     def _extract_all_json_candidates(self, response: str) -> list:
@@ -606,8 +612,8 @@ class BaseModalProcessor:
 
         import re
 
-        # Pre-process: Remove thinking/reasoning tags that some models use
-        # This handles models like qwen2.5-think, deepseek-r1 that wrap reasoning in tags
+        # 预处理：移除部分模型使用的 thinking/reasoning 标签。
+        # 兼容 qwen2.5-think、deepseek-r1 等会用标签包裹推理内容的模型。
         cleaned_response = re.sub(
             r"<think>.*?</think>", "", response, flags=re.DOTALL | re.IGNORECASE
         )
@@ -618,13 +624,13 @@ class BaseModalProcessor:
             flags=re.DOTALL | re.IGNORECASE,
         )
 
-        # Method 1: JSON in code blocks
+        # 方法 1：提取代码块中的 JSON。
         json_blocks = re.findall(
             r"```(?:json)?\s*(\{.*?\})\s*```", cleaned_response, re.DOTALL
         )
         candidates.extend(json_blocks)
 
-        # Method 2: Balanced braces
+        # 方法 2：按平衡花括号提取。
         brace_count = 0
         start_pos = -1
 
@@ -638,7 +644,7 @@ class BaseModalProcessor:
                 if brace_count == 0 and start_pos != -1:
                     candidates.append(cleaned_response[start_pos : i + 1])
 
-        # Method 3: Simple regex fallback
+        # 方法 3：简单正则兜底。
         simple_match = re.search(r"\{.*\}", cleaned_response, re.DOTALL)
         if simple_match:
             candidates.append(simple_match.group(0))
@@ -657,27 +663,27 @@ class BaseModalProcessor:
 
     def _basic_json_cleanup(self, json_str: str) -> str:
         """Basic cleanup for common JSON issues"""
-        # Remove extra whitespace
+        # 移除多余空白。
         json_str = json_str.strip()
 
-        # Fix common quote issues
+        # 修复常见引号问题。
         json_str = json_str.replace('"', '"').replace('"', '"')  # Smart quotes
         json_str = json_str.replace(""", "'").replace(""", "'")  # Smart apostrophes
 
-        # Fix trailing commas (simple case)
+        # 修复尾随逗号（简单场景）。
         json_str = re.sub(r",(\s*[}\]])", r"\1", json_str)
 
         return json_str
 
     def _progressive_quote_fix(self, json_str: str) -> str:
         """Progressive fixing of quote and escape issues"""
-        # Only escape unescaped backslashes before quotes
+        # 只转义引号前未转义的反斜杠。
         json_str = re.sub(r'(?<!\\)\\(?=")', r"\\\\", json_str)
 
-        # Fix unescaped backslashes in string values (more conservative)
+        # 更保守地修复字符串值中未转义的反斜杠。
         def fix_string_content(match):
             content = match.group(1)
-            # Only escape obvious problematic patterns
+            # 只转义明显有问题的模式。
             content = re.sub(r"\\(?=[a-zA-Z])", r"\\\\", content)  # \alpha -> \\alpha
             return f'"{content}"'
 
@@ -688,21 +694,21 @@ class BaseModalProcessor:
         """Extract required fields using regex as last resort"""
         logger.warning("Using regex fallback for JSON parsing")
 
-        # Extract detailed_description
+        # 提取 detailed_description。
         desc_match = re.search(
             r'"detailed_description":\s*"([^"]*(?:\\.[^"]*)*)"', response, re.DOTALL
         )
         description = desc_match.group(1) if desc_match else ""
 
-        # Extract entity_name
+        # 提取 entity_name。
         name_match = re.search(r'"entity_name":\s*"([^"]*(?:\\.[^"]*)*)"', response)
         entity_name = name_match.group(1) if name_match else "unknown_entity"
 
-        # Extract entity_type
+        # 提取 entity_type。
         type_match = re.search(r'"entity_type":\s*"([^"]*(?:\\.[^"]*)*)"', response)
         entity_type = type_match.group(1) if type_match else "unknown"
 
-        # Extract summary
+        # 提取 summary。
         summary_match = re.search(
             r'"summary":\s*"([^"]*(?:\\.[^"]*)*)"', response, re.DOTALL
         )
@@ -735,7 +741,7 @@ class BaseModalProcessor:
             logger.error(f"Chunk {chunk_id} not found")
             return
 
-        # Create text chunk for vector database
+        # 为向量数据库创建文本 chunk。
         chunk_vdb_data = {
             chunk_id: {
                 "content": chunk_data["content"],
@@ -751,10 +757,10 @@ class BaseModalProcessor:
         pipeline_status = await get_namespace_data("pipeline_status")
         pipeline_status_lock = get_pipeline_status_lock()
 
-        # Prepare chunk for extraction
+        # 准备用于实体关系抽取的 chunk。
         chunks = {chunk_id: chunk_data}
 
-        # Extract entities and relationships
+        # 抽取实体和关系。
         chunk_results = await extract_entities(
             chunks=chunks,
             global_config=self.global_config,
@@ -763,12 +769,12 @@ class BaseModalProcessor:
             llm_response_cache=self.hashing_kv,
         )
 
-        # Add "belongs_to" relationships for all extracted entities
+        # 为所有抽取出的实体添加 belongs_to 关系。
         processed_chunk_results = []
         for maybe_nodes, maybe_edges in chunk_results:
             for entity_name in maybe_nodes.keys():
                 if entity_name != modal_entity_name:  # Skip self-relationship
-                    # Create belongs_to relationship
+                    # 创建 belongs_to 关系。
                     relation_data = {
                         "description": f"Entity {entity_name} belongs to {modal_entity_name}",
                         "keywords": "belongs_to,part_of,contained_in",
@@ -795,13 +801,13 @@ class BaseModalProcessor:
                     }
                     await self.relationships_vdb.upsert(relation_vdb_data)
 
-                    # Add to maybe_edges
+                    # 添加到 maybe_edges。
                     maybe_edges[(entity_name, modal_entity_name)] = [relation_data]
 
             processed_chunk_results.append((maybe_nodes, maybe_edges))
 
         if not batch_mode:
-            # Merge with correct file_path parameter
+            # 使用正确的 file_path 参数合并。
             file_path = chunk_data.get("file_path", "manual_creation")
             doc_id = chunk_data.get("full_doc_id")
             await merge_nodes_and_edges(
@@ -823,7 +829,7 @@ class BaseModalProcessor:
                 file_path=file_path,
             )
 
-            # Ensure all storage updates are complete
+            # 确保所有存储更新完成。
             await self.lightrag._insert_done()
 
         return processed_chunk_results
@@ -878,7 +884,7 @@ class ImageModalProcessor(BaseModalProcessor):
             Tuple of (enhanced_caption, entity_info)
         """
         try:
-            # Parse image content (reuse existing logic)
+            # 兼容字符串 JSON 和 dict 两种输入，外部解析器可直接传结构化结果。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -896,23 +902,23 @@ class ImageModalProcessor(BaseModalProcessor):
             )
             section_path = content_data.get("_section_path", "")
 
-            # Validate image path
+            # 图片处理必须有真实文件路径，后续视觉模型需要读取图片内容。
             if not image_path:
                 raise ValueError(
                     f"No image path provided in modal_content: {modal_content}"
                 )
 
-            # Convert to Path object and check if it exists
+            # 转为 Path 对象并检查文件是否存在。
             image_path_obj = Path(image_path)
             if not image_path_obj.exists():
                 raise FileNotFoundError(f"Image file not found: {image_path}")
 
-            # Extract context for current item
+            # 取当前图片附近的正文上下文，让视觉描述能结合章节和文本语义。
             context = ""
             if item_info:
                 context = self._get_context_for_item(item_info)
 
-            # Build detailed visual analysis prompt with context
+            # 有上下文时使用增强提示词；没有上下文时回退到基础视觉分析提示词。
             if context:
                 vision_prompt = PROMPTS.get(
                     "vision_prompt_with_context", PROMPTS["vision_prompt"]
@@ -937,26 +943,26 @@ class ImageModalProcessor(BaseModalProcessor):
                     footnotes=footnotes if footnotes else "None",
                 )
 
-            # Encode image to base64
+            # 将图片编码成 base64，交给兼容 OpenAI 风格的视觉模型函数。
             image_base64 = self._encode_image_to_base64(image_path)
             if not image_base64:
                 raise RuntimeError(f"Failed to encode image to base64: {image_path}")
 
-            # Call vision model with encoded image
+            # 使用编码后的图片调用视觉模型。
             response = await self.modal_caption_func(
                 vision_prompt,
                 image_data=image_base64,
                 system_prompt=PROMPTS["IMAGE_ANALYSIS_SYSTEM"],
             )
 
-            # Parse response (reuse existing logic)
+            # 解析模型返回的 JSON，得到增强描述和主实体信息。
             enhanced_caption, entity_info = self._parse_response(response, entity_name)
 
             return enhanced_caption, entity_info
 
         except Exception as e:
             logger.error(f"Error generating image description: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -979,12 +985,12 @@ class ImageModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Process image content with context support"""
         try:
-            # Generate description and entity info
+            # 先生成图片描述和实体，再把原始 caption/footnote/邻近文本一起写入 chunk。
             enhanced_caption, entity_info = await self.generate_description_only(
                 modal_content, content_type, item_info, entity_name
             )
 
-            # Build complete image content
+            # 构造完整图片 chunk，保留路径、标题、脚注和上下文，便于检索时引用来源。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -1023,7 +1029,7 @@ class ImageModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error processing image content: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1097,7 +1103,7 @@ class TableModalProcessor(BaseModalProcessor):
             Tuple of (enhanced_caption, entity_info)
         """
         try:
-            # Parse table content (reuse existing logic)
+            # 兼容字符串 JSON 和 dict 两种表格输入，统一成 content_data。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -1111,12 +1117,12 @@ class TableModalProcessor(BaseModalProcessor):
             table_body = format_table_body(get_table_body(content_data))
             table_footnote = normalize_caption_list(content_data.get("table_footnote"))
 
-            # Extract context for current item
+            # 表格描述结合邻近正文，帮助模型理解列名、指标和章节语境。
             context = ""
             if item_info:
                 context = self._get_context_for_item(item_info)
 
-            # Build table analysis prompt with context
+            # 有上下文时使用增强提示词；没有上下文时使用基础表格分析提示词。
             if context:
                 table_prompt = PROMPTS.get(
                     "table_prompt_with_context", PROMPTS["table_prompt"]
@@ -1141,13 +1147,13 @@ class TableModalProcessor(BaseModalProcessor):
                     table_footnote=table_footnote if table_footnote else "None",
                 )
 
-            # Call LLM for table analysis
+            # 调用 LLM 进行表格分析。
             response = await self.modal_caption_func(
                 table_prompt,
                 system_prompt=PROMPTS["TABLE_ANALYSIS_SYSTEM"],
             )
 
-            # Parse response (reuse existing logic)
+            # 解析模型返回的 JSON，得到表格增强描述和主实体信息。
             enhanced_caption, entity_info = self._parse_table_response(
                 response, entity_name
             )
@@ -1156,7 +1162,7 @@ class TableModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error generating table description: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1179,12 +1185,12 @@ class TableModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Process table content with context support"""
         try:
-            # Generate description and entity info
+            # 先生成表格描述和实体，再把表格正文/标题/脚注写入完整 chunk。
             enhanced_caption, entity_info = await self.generate_description_only(
                 modal_content, content_type, item_info, entity_name
             )
 
-            # Parse table content for building complete chunk
+            # 重新整理表格内容，确保写入 chunk 的字段格式稳定。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -1198,7 +1204,7 @@ class TableModalProcessor(BaseModalProcessor):
             table_body = format_table_body(get_table_body(content_data))
             table_footnote = normalize_caption_list(content_data.get("table_footnote"))
 
-            # Build complete table content
+            # 构造完整表格 chunk，保留结构化表体和 LLM 生成的解释。
             modal_chunk = PROMPTS["table_chunk"].format(
                 table_img_path=table_img_path,
                 table_caption=", ".join(table_caption) if table_caption else "None",
@@ -1218,7 +1224,7 @@ class TableModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error processing table content: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1292,7 +1298,7 @@ class EquationModalProcessor(BaseModalProcessor):
             Tuple of (enhanced_caption, entity_info)
         """
         try:
-            # Parse equation content (reuse existing logic)
+            # 兼容 latex/equation/text 等常见公式字段别名。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -1303,12 +1309,12 @@ class EquationModalProcessor(BaseModalProcessor):
 
             equation_text, equation_format = get_equation_text_and_format(content_data)
 
-            # Extract context for current item
+            # 公式解释结合邻近正文，帮助模型推断变量含义和使用场景。
             context = ""
             if item_info:
                 context = self._get_context_for_item(item_info)
 
-            # Build equation analysis prompt with context
+            # 有上下文时使用增强提示词；没有上下文时使用基础公式分析提示词。
             if context:
                 equation_prompt = PROMPTS.get(
                     "equation_prompt_with_context", PROMPTS["equation_prompt"]
@@ -1329,13 +1335,13 @@ class EquationModalProcessor(BaseModalProcessor):
                     else "descriptive name for this equation",
                 )
 
-            # Call LLM for equation analysis
+            # 调用 LLM 进行公式分析。
             response = await self.modal_caption_func(
                 equation_prompt,
                 system_prompt=PROMPTS["EQUATION_ANALYSIS_SYSTEM"],
             )
 
-            # Parse response (reuse existing logic)
+            # 解析模型返回的 JSON，得到公式增强描述和主实体信息。
             enhanced_caption, entity_info = self._parse_equation_response(
                 response, entity_name
             )
@@ -1344,7 +1350,7 @@ class EquationModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error generating equation description: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1367,12 +1373,12 @@ class EquationModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Process equation content with context support"""
         try:
-            # Generate description and entity info
+            # 先生成公式描述和实体，再把公式原文与格式写入完整 chunk。
             enhanced_caption, entity_info = await self.generate_description_only(
                 modal_content, content_type, item_info, entity_name
             )
 
-            # Parse equation content for building complete chunk
+            # 重新读取公式内容，确保 chunk 中保留最终采用的文本和格式。
             if isinstance(modal_content, str):
                 try:
                     content_data = json.loads(modal_content)
@@ -1383,7 +1389,7 @@ class EquationModalProcessor(BaseModalProcessor):
 
             equation_text, equation_format = get_equation_text_and_format(content_data)
 
-            # Build complete equation content
+            # 构造完整公式 chunk，便于按公式文本或解释检索。
             modal_chunk = PROMPTS["equation_chunk"].format(
                 equation_text=equation_text,
                 equation_format=equation_format,
@@ -1401,7 +1407,7 @@ class EquationModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error processing equation content: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1475,12 +1481,12 @@ class GenericModalProcessor(BaseModalProcessor):
             Tuple of (enhanced_caption, entity_info)
         """
         try:
-            # Extract context for current item
+            # 通用处理器也尽量利用上下文，适配用户自定义模态类型。
             context = ""
             if item_info:
                 context = self._get_context_for_item(item_info)
 
-            # Build generic analysis prompt with context
+            # 有上下文时使用增强提示词；没有上下文时保留基础泛型分析。
             if context:
                 generic_prompt = PROMPTS.get(
                     "generic_prompt_with_context", PROMPTS["generic_prompt"]
@@ -1501,7 +1507,7 @@ class GenericModalProcessor(BaseModalProcessor):
                     content=str(modal_content),
                 )
 
-            # Call LLM for generic analysis
+            # 调用 LLM 进行通用内容分析。
             response = await self.modal_caption_func(
                 generic_prompt,
                 system_prompt=PROMPTS["GENERIC_ANALYSIS_SYSTEM"].format(
@@ -1509,7 +1515,7 @@ class GenericModalProcessor(BaseModalProcessor):
                 ),
             )
 
-            # Parse response (reuse existing logic)
+            # 解析模型返回的 JSON，得到泛型内容描述和实体信息。
             enhanced_caption, entity_info = self._parse_generic_response(
                 response, entity_name, content_type
             )
@@ -1518,7 +1524,7 @@ class GenericModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error generating {content_type} description: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1541,12 +1547,12 @@ class GenericModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Process generic modal content with context support"""
         try:
-            # Generate description and entity info
+            # 先生成描述和实体，再把自定义内容包装成统一 chunk。
             enhanced_caption, entity_info = await self.generate_description_only(
                 modal_content, content_type, item_info, entity_name
             )
 
-            # Build complete content
+            # 通用 chunk 保留原始内容字符串和增强描述，保证未知类型也能被检索。
             modal_chunk = PROMPTS["generic_chunk"].format(
                 content_type=content_type.title(),
                 content=str(modal_content),
@@ -1564,7 +1570,7 @@ class GenericModalProcessor(BaseModalProcessor):
 
         except Exception as e:
             logger.error(f"Error processing {content_type} content: {e}")
-            # Fallback processing
+            # 兜底处理。
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name

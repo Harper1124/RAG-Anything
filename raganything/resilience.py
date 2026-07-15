@@ -21,11 +21,10 @@ logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-# Default transient exceptions that are safe to retry.
-# Intentionally focused on network / upstream failures.
-# Local programming errors (TypeError, ValueError, KeyError, etc.) and most
-# OSError subclasses (FileNotFoundError, PermissionError, ...) should not be
-# retried by default.
+# 默认可安全重试的瞬时异常。
+# 有意聚焦在网络或上游服务失败上。
+# 本地编程错误（TypeError、ValueError、KeyError 等）以及大多数
+# 多数 OSError 子类（FileNotFoundError、PermissionError 等）默认不应重试。
 _DEFAULT_RETRYABLE: tuple[Type[BaseException], ...] = (
     ConnectionError,
     TimeoutError,
@@ -259,9 +258,8 @@ class CircuitBreaker:
         self.reset_timeout = reset_timeout
         self.name = name
 
-        # Exceptions that are treated as upstream failures.
-        # By default these mirror the retry helpers so application bugs do not
-        # open the breaker unless explicitly configured to do so.
+        # 被视为上游失败的异常类型。
+        # 默认与重试工具保持一致，避免应用代码错误触发熔断器，除非显式配置。
         self._failure_exceptions: tuple[Type[BaseException], ...] = tuple(
             failure_exceptions or _DEFAULT_RETRYABLE
         )
@@ -269,7 +267,7 @@ class CircuitBreaker:
         self._failure_count = 0
         self._last_failure_time: float = 0.0
         self._state: str = "closed"  # closed | open | half-open
-        # Concurrency control for half-open single-flight behaviour
+        # 半开状态 single-flight 行为的并发控制。
         self._lock = threading.Lock()
         self._trial_in_flight: bool = False
 
@@ -294,12 +292,11 @@ class CircuitBreaker:
         with self._lock:
             now = time.time()
             if self._state == "half-open":
-                # A failed half-open probe should reopen the breaker immediately.
+                # 半开探测失败后应立即重新打开熔断器。
                 self._failure_count = self.failure_threshold
             else:
-                # Only failures within the configured window contribute towards
-                # opening the breaker. A stale failure should not count against
-                # the next request burst.
+                # 只有配置窗口内的失败才计入打开熔断器的条件。
+                # 过期失败不应影响下一波请求。
                 if (
                     self._last_failure_time
                     and now - self._last_failure_time >= self.reset_timeout
@@ -325,28 +322,28 @@ class CircuitBreaker:
         - If the breaker is closed, allow the call.
         """
         with self._lock:
-            # Transition open -> half-open if timeout has elapsed.
+            # 超时后从 open 转为 half-open。
             if self._state == "open":
                 if time.time() - self._last_failure_time >= self.reset_timeout:
                     self._state = "half-open"
 
             if self._state == "open":
-                # Still within timeout window.
+                # 仍处于超时窗口内。
                 raise self.CircuitBreakerOpen(
                     f"Circuit breaker '{self.name}' is open — call rejected"
                 )
 
             if self._state == "half-open":
                 if self._trial_in_flight:
-                    # Single-flight: only one trial call is allowed.
+                    # 单飞模式 single-flight：只允许一个试探调用。
                     raise self.CircuitBreakerOpen(
                         f"Circuit breaker '{self.name}' is half-open — trial in progress"
                     )
-                # Mark that a trial call is now in-flight.
+                # 标记当前已有试探调用正在进行。
                 self._trial_in_flight = True
                 return
 
-            # closed: allow call as normal.
+            # 处于 closed 状态时：正常允许调用。
             return
 
     def __call__(self, func: F) -> F:
@@ -360,14 +357,12 @@ class CircuitBreaker:
                 self.record_success()
                 return result
             except tuple(self._failure_exceptions):
-                # Upstream / transient failure: contributes towards opening
-                # the breaker.
+                # 上游/瞬时失败：计入打开熔断器的失败统计。
                 self.record_failure()
                 raise
             except Exception:
-                # Application bug or non-transient local error: do not treat as
-                # upstream instability. We still need to clear the half-open
-                # trial gate so that future calls are not permanently blocked.
+                # 应用代码错误或非瞬时本地错误：不视为上游不稳定。
+                # 但仍需清理 half-open 试探门闩，避免后续调用被永久阻塞。
                 with self._lock:
                     if self._state == "half-open":
                         self._trial_in_flight = False

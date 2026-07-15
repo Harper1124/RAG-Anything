@@ -7,6 +7,9 @@ This script integrates:
 3. Specialized processing for multimodal content (using different processors)
 """
 
+# 这个模块是 RAGAnything 的总装配入口，负责把配置、解析器、
+# 并把 LightRAG 存储、多模态处理器和查询/批处理能力串成一个完整工作流。
+
 import os
 from typing import Dict, Any, Optional, Callable
 import sys
@@ -16,18 +19,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Add project root directory to Python path
+# 将项目根目录加入 Python 路径。
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-# Load environment variables from .env file BEFORE importing LightRAG
-# This is critical for TIKTOKEN_CACHE_DIR to work properly in offline environments
-# The OS environment variables take precedence over the .env file
+# 在导入 LightRAG 前加载 .env 环境变量。
+# 这对离线环境中的 TIKTOKEN_CACHE_DIR 正常生效很关键。
+# 操作系统环境变量优先级高于 .env 文件。
 load_dotenv(dotenv_path=".env", override=False)
 
 from lightrag import LightRAG
 from lightrag.utils import logger
 
-# Import configuration and modules
+# 导入配置和功能模块。
 from raganything.config import RAGAnythingConfig
 from raganything.query import QueryMixin
 from raganything.processor import ProcessorMixin
@@ -36,7 +39,7 @@ from raganything.utils import get_processor_supports
 from raganything.parser import MineruParser, SUPPORTED_PARSERS, get_parser
 from raganything.callbacks import CallbackManager
 
-# Import specialized processors
+# 导入专用多模态处理器。
 from raganything.modalprocessors import (
     ImageModalProcessor,
     TableModalProcessor,
@@ -51,7 +54,7 @@ from raganything.modalprocessors import (
 class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
     """Multimodal Document Processing Pipeline - Complete document parsing and insertion pipeline"""
 
-    # Core Components
+    # 核心组件
     # ---
     lightrag: Optional[LightRAG] = field(default=None)
     """Optional pre-initialized LightRAG instance."""
@@ -68,7 +71,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
     config: Optional[RAGAnythingConfig] = field(default=None)
     """Configuration object, if None will create with environment variables."""
 
-    # LightRAG Configuration
+    # 关于 LightRAG 的配置
     # ---
     lightrag_kwargs: Dict[str, Any] = field(default_factory=dict)
     """Additional keyword arguments for LightRAG initialization when lightrag is not provided.
@@ -83,7 +86,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
     - max_parallel_insert, max_graph_nodes, addon_params, etc.
     """
 
-    # Internal State
+    # 内部状态
     # ---
     modal_processors: Dict[str, Any] = field(default_factory=dict, init=False)
     """Dictionary of multimodal processors."""
@@ -107,28 +110,28 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
 
     def __post_init__(self):
         """Post-initialization setup following LightRAG pattern"""
-        # Initialize configuration if not provided
+        # 初始化配置；调用方没有传入时，统一从默认值和环境变量构造。
         if self.config is None:
             self.config = RAGAnythingConfig()
 
-        # Set working directory
+        # 工作目录会被 LightRAG、解析缓存和中间产物共同使用。
         self.working_dir = self.config.working_dir
 
-        # Set up logger (use existing logger, don't configure it)
+        # 复用 LightRAG 的 logger，避免库代码重复改全局日志配置。
         self.logger = logger
 
-        # Set up document parser
+        # 根据配置选择内置或用户注册的文档解析器。
         self.doc_parser = get_parser(self.config.parser)
 
-        # Register close method for cleanup
+        # 进程退出时尝试刷盘和关闭底层存储，减少缓存/索引丢失。
         atexit.register(self.close)
 
-        # Create working directory if needed
+        # 按需创建工作目录。
         if not os.path.exists(self.working_dir):
             os.makedirs(self.working_dir)
             self.logger.info(f"Created working directory: {self.working_dir}")
 
-        # Log configuration info
+        # 记录配置信息。
         self.logger.info("RAGAnything initialized with config:")
         self.logger.info(f"  Working directory: {self.config.working_dir}")
         self.logger.info(f"  Parser: {self.config.parser}")
@@ -157,12 +160,12 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 loop = None
 
             if loop is not None and loop.is_running():
-                # Case 1: We're inside a running event loop, schedule cleanup task
+                # 情况 1：当前已有运行中的事件循环，调度清理任务即可。
                 loop.create_task(self.finalize_storages())
             else:
-                # Case 2/3: No running loop. Clean up any stale loop reference
-                # so asyncio.run() can create a fresh one (Python 3.10+ raises
-                # RuntimeError if a loop is already set for the thread).
+                # 情况 2/3：没有运行中的事件循环。先清理过期 loop 引用，
+                # 让 asyncio.run() 可以创建新 loop（Python 3.10+ 在线程已设置
+                # 在线程已设置 loop 时可能抛 RuntimeError）。
                 if loop is not None:
                     try:
                         loop.close()
@@ -171,11 +174,9 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                     asyncio.set_event_loop(None)
                 asyncio.run(self.finalize_storages())
         except Exception:
-            # Silently ignore during interpreter shutdown - the event loop and
-            # resources are being torn down anyway, and printing may fail if
-            # stdout/stderr are already closed. This avoids the noisy
-            # "There is no current event loop in thread 'MainThread'" warning
-            # that confused users (#135).
+            # 解释器关闭期间静默忽略异常：此时事件循环和资源本就正在销毁，
+            # 标准输出 stdout/stderr 也可能已经关闭，打印错误反而会产生噪声。
+            # 这样可避免用户困惑的 “MainThread 中没有当前事件循环” 警告（#135）。
             pass
 
     def _create_context_config(self) -> ContextConfig:
@@ -208,10 +209,10 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 "LightRAG instance must be initialized before creating processors"
             )
 
-        # Create context extractor
+        # 多模态处理器共享同一个上下文提取器，保证图像/表格/公式都能看到邻近文本。
         self.context_extractor = self._create_context_extractor()
 
-        # Create different multimodal processors based on configuration
+        # 按配置挂载专用处理器；后续会按内容 type 分发到对应处理器。
         self.modal_processors = {}
 
         if self.config.enable_image_processing:
@@ -235,7 +236,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 context_extractor=self.context_extractor,
             )
 
-        # Always include generic processor as fallback
+        # 通用 generic 处理器始终保留，兜底处理未知或自定义的多模态类型。
         self.modal_processors["generic"] = GenericModalProcessor(
             lightrag=self.lightrag,
             modal_caption_func=self.llm_model_func,
@@ -258,7 +259,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
     async def _ensure_lightrag_initialized(self):
         """Ensure LightRAG instance is initialized, create if necessary"""
         try:
-            # Check parser installation first
+            # 先检查解析器依赖，避免 LightRAG 初始化完才发现解析工具不可用。
             if not self._parser_installation_checked:
                 if not self.doc_parser.check_installation():
                     error_msg = (
@@ -272,8 +273,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 self.logger.info(f"Parser '{self.config.parser}' installation verified")
 
             if self.lightrag is not None:
-                # LightRAG was pre-provided, but we need to ensure it's properly initialized
-                # Inherit model functions from LightRAG if not explicitly provided
+                # 调用方传入已有 LightRAG 时，只补齐 RAGAnything 需要的函数和缓存。
                 if self.llm_model_func is None and hasattr(
                     self.lightrag, "llm_model_func"
                 ):
@@ -287,7 +287,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                     self.logger.debug("Inherited embedding_func from LightRAG instance")
 
                 try:
-                    # Ensure LightRAG storages are initialized
+                    # 确保存储层已经初始化；预构造实例可能还没调用 initialize_storages。
                     if (
                         not hasattr(self.lightrag, "_storages_status")
                         or self.lightrag._storages_status.name != "INITIALIZED"
@@ -302,7 +302,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
 
                         await initialize_pipeline_status()
 
-                    # Initialize parse cache if not already done
+                    # 解析缓存复用 LightRAG 的 KV 存储接口，便于随存储后端一起切换。
                     if self.parse_cache is None:
                         self.logger.info(
                             "Initializing parse cache for pre-provided LightRAG instance"
@@ -331,7 +331,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                         )
                         await self.multimodal_status_cache.initialize()
 
-                    # Initialize processors if not already done
+                    # 存储与模型函数都就绪后，才能创建多模态处理器。
                     if not self.modal_processors:
                         self._initialize_processors()
 
@@ -344,7 +344,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                     self.logger.error(error_msg, exc_info=True)
                     return {"success": False, "error": error_msg}
 
-            # Validate required functions for creating new LightRAG instance
+            # 没有外部 LightRAG 时，必须由调用方提供 LLM 和 embedding 函数。
             if self.llm_model_func is None:
                 error_msg = "llm_model_func must be provided when LightRAG is not pre-initialized"
                 self.logger.error(error_msg)
@@ -357,17 +357,17 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
 
             from lightrag.kg.shared_storage import initialize_pipeline_status
 
-            # Prepare LightRAG initialization parameters
+            # 先放入 RAGAnything 必需参数，再合并用户透传的 LightRAG 参数。
             lightrag_params = {
                 "working_dir": self.working_dir,
                 "llm_model_func": self.llm_model_func,
                 "embedding_func": self.embedding_func,
             }
 
-            # Merge user-provided lightrag_kwargs, which can override defaults
+            # 合并用户传入的 lightrag_kwargs，允许覆盖默认值。
             lightrag_params.update(self.lightrag_kwargs)
 
-            # Log the parameters being used for initialization (excluding sensitive data)
+            # 记录初始化参数，同时排除敏感数据。
             log_params = {
                 k: v
                 for k, v in lightrag_params.items()
@@ -377,12 +377,12 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             self.logger.info(f"Initializing LightRAG with parameters: {log_params}")
 
             try:
-                # Create LightRAG instance with merged parameters
+                # 创建 LightRAG 后立刻初始化缓存和多模态处理器，形成可用实例。
                 self.lightrag = LightRAG(**lightrag_params)
                 await self.lightrag.initialize_storages()
                 await initialize_pipeline_status()
 
-                # Initialize parse cache storage using LightRAG's KV storage
+                # 使用 LightRAG 的 KV 存储初始化解析缓存。
                 self.parse_cache = self.lightrag.key_string_value_json_storage_cls(
                     namespace="parse_cache",
                     workspace=self.lightrag.workspace,
@@ -401,7 +401,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 )
                 await self.multimodal_status_cache.initialize()
 
-                # Initialize processors after LightRAG is ready
+                # 等 LightRAG 就绪后再初始化处理器。
                 self._initialize_processors()
 
                 self.logger.info(
@@ -430,9 +430,9 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             try:
                 rag_anything = RAGAnything(...)
                 await rag_anything.process_file("document.pdf")
-                # ... other operations ...
+                # ... 其他操作 ...
             finally:
-                # Always finalize storages to clean up resources
+                # 始终 finalize 存储以清理资源。
                 if rag_anything:
                     await rag_anything.finalize_storages()
 
@@ -444,7 +444,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
         try:
             tasks = []
 
-            # Finalize parse cache if it exists
+            # 将所有可刷盘的存储收集起来并发 finalize，缩短关闭耗时。
             if self.parse_cache is not None:
                 tasks.append(self.parse_cache.finalize())
                 self.logger.debug("Scheduled parse cache finalization")
@@ -453,14 +453,14 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
                 tasks.append(self.multimodal_status_cache.finalize())
                 self.logger.debug("Scheduled multimodal status cache finalization")
 
-            # Finalize LightRAG storages if LightRAG is initialized
+            # 如果 LightRAG 已初始化，则 finalize 其内部存储。
             if self.lightrag is not None and hasattr(
                 self.lightrag, "finalize_storages"
             ):
                 tasks.append(self.lightrag.finalize_storages())
                 self.logger.debug("Scheduled LightRAG storages finalization")
 
-            # Run all finalization tasks concurrently
+            # 并发运行所有 finalize 任务。
             if tasks:
                 await asyncio.gather(*tasks)
                 self.logger.info("Successfully finalized all RAGAnything storages")
@@ -526,9 +526,9 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             },
         }
 
-        # Add LightRAG configuration if available
+        # 如有 LightRAG 配置，则加入返回信息。
         if self.lightrag_kwargs:
-            # Filter out sensitive data and callable objects for display
+            # 过滤敏感数据和可调用对象后再展示。
             safe_kwargs = {
                 k: v
                 for k, v in self.lightrag_kwargs.items()
@@ -582,7 +582,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             **context_kwargs: Context configuration parameters to update
                 (context_window, context_mode, max_context_tokens, etc.)
         """
-        # Update the main config
+        # 更新主配置对象。
         for key, value in context_kwargs.items():
             if hasattr(self.config, key):
                 setattr(self.config, key, value)
@@ -590,11 +590,11 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             else:
                 self.logger.warning(f"Unknown context config parameter: {key}")
 
-        # Recreate context extractor with new config if processors are initialized
+        # 如果处理器已初始化，则用新配置重建上下文提取器。
         if self.lightrag and self.modal_processors:
             try:
                 self.context_extractor = self._create_context_extractor()
-                # Update all processors with new context extractor
+                # 将新的上下文提取器同步到所有处理器。
                 for processor_name, processor in self.modal_processors.items():
                     processor.context_extractor = self.context_extractor
 

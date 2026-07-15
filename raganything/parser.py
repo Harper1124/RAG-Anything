@@ -21,6 +21,9 @@ For Office documents (.doc, .docx, .ppt, .pptx), please convert them to PDF
 format first.
 """
 
+# 中文导读：这个模块统一封装不同解析器的文件入口，并提供自定义解析器注册表。
+# 内置解析器包括 MinerU、Docling 和 PaddleOCR；调用方只需要按名称获取 Parser 实例。
+
 from __future__ import annotations
 
 
@@ -72,12 +75,12 @@ class Parser:
     Defines common functionality and constants for parsing different document types.
     """
 
-    # Define common file formats
+    # 定义通用文件格式集合。
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
     TEXT_FORMATS = {".txt", ".md"}
 
-    # Class-level logger
+    # 类级别 logger。
     logger = logging.getLogger(__name__)
 
     @staticmethod
@@ -99,12 +102,12 @@ class Parser:
         try:
             self.logger.info(f"Downloading file from URL: {url}")
 
-            # Parse URL to get path and extension
+            # 优先从 URL 路径保留扩展名，后续解析器依赖扩展名判断文件类型。
             parsed_url = urllib.parse.urlparse(url)
             path = Path(parsed_url.path)
             suffix = path.suffix if path.suffix else ""
 
-            # Create request with User-Agent to avoid 403 Forbidden from some sites
+            # 添加 User-Agent，降低部分站点拒绝默认 urllib 请求的概率。
             req = urllib.request.Request(
                 url,
                 data=None,
@@ -113,10 +116,10 @@ class Parser:
                 },
             )
 
-            # Open connection to get headers (with an explicit timeout to prevent hanging)
+            # 打开连接读取响应头，并设置显式超时避免卡死。
             response = urllib.request.urlopen(req, timeout=30)
 
-            # If no extension in URL, try Content-Type header
+            # 当 URL 没有扩展名时，尝试从 Content-Type 推断文件后缀。
             if not suffix:
                 content_type = (
                     response.headers.get("Content-Type", "").split(";")[0].strip()
@@ -131,12 +134,12 @@ class Parser:
                             f"Inferred file extension '{suffix}' from Content-Type: {content_type}"
                         )
 
-            # Create a temporary file with the correct extension
+            # 创建带正确扩展名的临时文件。
             fd, tmp_path = tempfile.mkstemp(suffix=suffix)
             os.close(fd)
             tmp_path = Path(tmp_path)
 
-            # Download the file content
+            # 下载到临时文件；调用方解析完成后负责清理临时路径。
             with open(tmp_path, "wb") as out_file:
                 shutil.copyfileobj(response, out_file)
 
@@ -146,7 +149,7 @@ class Parser:
             return tmp_path
 
         except Exception as e:
-            # Clean up temp file if it was created
+            # 下载失败时清理临时文件，避免残留半截文件被误用。
             if tmp_path and tmp_path.exists():
                 try:
                     tmp_path.unlink()
@@ -185,6 +188,7 @@ class Parser:
         Returns:
             Path like base_dir/paper_a1b2c3d4/ unique per absolute file path.
         """
+        # 同名文件可能来自不同目录，输出目录加入绝对路径 hash 避免互相覆盖。
         file_path = Path(file_path).resolve()
         stem = file_path.stem
         path_hash = hashlib.md5(str(file_path).encode()).hexdigest()[:8]
@@ -201,12 +205,14 @@ class Parser:
         command_names = ["libreoffice", "soffice"]
         candidates: List[str] = []
 
+        # 先查 PATH，再加入命令名本身，兼容不同系统安装方式。
         for command_name in command_names:
             resolved = shutil.which(command_name)
             if resolved:
                 candidates.append(resolved)
             candidates.append(command_name)
 
+        # 在 Windows 上 LibreOffice 常不在 PATH，额外探测 .exe 名和默认安装目录。
         if _IS_WINDOWS:
             for command_name in ["soffice.exe", "libreoffice.exe"]:
                 resolved = shutil.which(command_name)
@@ -225,6 +231,7 @@ class Parser:
                     if exe_path.exists():
                         candidates.append(str(exe_path))
 
+        # 去重后保留原顺序，后续逐个尝试直到转换成功。
         deduped: List[str] = []
         seen = set()
         for candidate in candidates:
@@ -251,14 +258,14 @@ class Parser:
             Path to the generated PDF file
         """
         try:
-            # Convert to Path object for easier handling
+            # 对 Office 文件统一先转 PDF，再走 PDF 解析流程。
             doc_path = Path(doc_path)
             if not doc_path.exists():
                 raise FileNotFoundError(f"Office document does not exist: {doc_path}")
 
             name_without_suff = doc_path.stem
 
-            # Prepare output directory
+            # 输出目录可由调用方指定；未指定时放在源文件旁的转换目录。
             if output_dir:
                 base_output_dir = Path(output_dir)
             else:
@@ -266,17 +273,16 @@ class Parser:
 
             base_output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Create temporary directory for PDF conversion
+            # 创建用于 PDF 转换的临时目录。
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_path = Path(temp_dir)
 
-                # Convert to PDF using LibreOffice
+                # 使用 LibreOffice 转换为 PDF。
                 cls.logger.info(
                     f"Converting {doc_path.name} to PDF using LibreOffice..."
                 )
 
-                # Try LibreOffice commands in order of preference, including
-                # Windows .exe names and standard install locations.
+                # 按候选命令顺序尝试 LibreOffice，兼容命令名和安装路径差异。
                 commands_to_try = cls._libreoffice_command_candidates()
 
                 conversion_successful = False
@@ -294,7 +300,7 @@ class Parser:
                             str(doc_path),
                         ]
 
-                        # Prepare conversion subprocess parameters
+                        # 准备转换子进程参数。
                         convert_subprocess_kwargs = {
                             "capture_output": True,
                             "text": True,
@@ -303,7 +309,7 @@ class Parser:
                             "errors": "ignore",
                         }
 
-                        # Hide console window on Windows
+                        # 在 Windows 下隐藏 LibreOffice 子进程窗口，避免批处理时闪窗。
                         if _IS_WINDOWS:
                             convert_subprocess_kwargs["creationflags"] = (
                                 subprocess.CREATE_NO_WINDOW
@@ -324,10 +330,9 @@ class Parser:
                                 f"LibreOffice command '{cmd}' failed: {result.stderr}"
                             )
                     except FileNotFoundError:
-                        # Only warn when all candidates are exhausted; otherwise
-                        # log at debug level so that the normal fallback from
-                        # 'libreoffice' → 'soffice' does not surface a spurious
-                        # WARNING to users whose system only has 'soffice'.
+                        # 只有所有候选命令都失败时才警告；否则只打 debug 日志。
+                        # 这样从 'libreoffice' 正常回退到 'soffice' 时，不会给
+                        # 只安装了 'soffice' 的用户暴露误导性的 WARNING。
                         if is_last:
                             cls.logger.warning(f"LibreOffice command '{cmd}' not found")
                         else:
@@ -353,7 +358,7 @@ class Parser:
                         "Alternatively, convert the document to PDF manually."
                     )
 
-                # Find the generated PDF
+                # 在 LibreOffice 输出成功后，从临时目录找到生成的 PDF。
                 pdf_files = list(temp_path.glob("*.pdf"))
                 if not pdf_files:
                     raise RuntimeError(
@@ -366,14 +371,14 @@ class Parser:
                     f"Generated PDF: {pdf_path.name} ({pdf_path.stat().st_size} bytes)"
                 )
 
-                # Validate the generated PDF
+                # 过小的 PDF 通常代表转换失败或空文件，提前报错更清晰。
                 if pdf_path.stat().st_size < 100:  # Very small file, likely empty
                     raise RuntimeError(
                         "Generated PDF appears to be empty or corrupted. "
                         "Original file may have issues or LibreOffice conversion failed."
                     )
 
-                # Copy PDF to final output directory
+                # 复制到最终输出目录，临时目录随后会自动删除。
                 final_pdf_path = base_output_dir / f"{name_without_suff}.pdf"
                 import shutil
 
@@ -404,17 +409,17 @@ class Parser:
             if not text_path.exists():
                 raise FileNotFoundError(f"Text file does not exist: {text_path}")
 
-            # Supported text formats
+            # 支持的文本格式。
             supported_text_formats = {".txt", ".md"}
             if text_path.suffix.lower() not in supported_text_formats:
                 raise ValueError(f"Unsupported text format: {text_path.suffix}")
 
-            # Read the text content
+            # 读取文本内容。
             try:
                 with open(text_path, "r", encoding="utf-8") as f:
                     text_content = f.read()
             except UnicodeDecodeError:
-                # Try with different encodings
+                # 尝试不同编码。
                 for encoding in ["gbk", "latin-1", "cp1252"]:
                     try:
                         with open(text_path, "r", encoding=encoding) as f:
@@ -430,7 +435,7 @@ class Parser:
                         f"Could not decode text file {text_path.name} with any supported encoding"
                     )
 
-            # Prepare output directory
+            # 准备输出目录。
             if output_dir:
                 base_output_dir = Path(output_dir)
             else:
@@ -439,7 +444,7 @@ class Parser:
             base_output_dir.mkdir(parents=True, exist_ok=True)
             pdf_path = base_output_dir / f"{text_path.stem}.pdf"
 
-            # Convert text to PDF
+            # 将文本转换为 PDF。
             cls.logger.info(f"Converting {text_path.name} to PDF...")
 
             try:
@@ -473,7 +478,7 @@ class Parser:
                         f"Failed to register WenQuanYi font: {e}. Chinese characters may not render correctly."
                     )
 
-                # Create PDF document
+                # 创建 PDF 文档。
                 doc = SimpleDocTemplate(
                     str(pdf_path),
                     pagesize=A4,
@@ -483,7 +488,7 @@ class Parser:
                     bottomMargin=inch,
                 )
 
-                # Get styles
+                # 获取样式。
                 styles = getSampleStyleSheet()
                 normal_style = styles["Normal"]
                 heading_style = styles["Heading1"]
@@ -491,19 +496,18 @@ class Parser:
                     normal_style.fontName = "WenQuanYi"
                     heading_style.fontName = "WenQuanYi"
 
-                # Try to register a font that supports Chinese characters
-                # UnicodeCIDFont only supports specific CID font names:
-                #   STSong-Light (Chinese), MSung-Light (Chinese Traditional),
-                #   HeiseiMin-W3 / HeiseiKakuGo-W5 (Japanese),
-                #   HYSMyeongJo-Medium (Korean)
-                # System font names like "SimSun", "SimHei", "STHeiti" are
-                # NOT valid CID names and silently fail (#24).
+                # 尝试注册支持中文字符的字体。
+                # 字体 UnicodeCIDFont 只支持特定 CID 字体名：
+                #   字体 STSong-Light（简体中文）、MSung-Light（繁体中文）、
+                #   字体 HeiseiMin-W3 / HeiseiKakuGo-W5（日文）、
+                #   字体 HYSMyeongJo-Medium（韩文）。
+                # "SimSun"、"SimHei"、"STHeiti" 等系统字体名不是有效 CID 名，
+                # 会静默失败（#24）。
                 try:
                     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 
-                    # STSong-Light is the standard CID font for Simplified
-                    # Chinese and works cross-platform (reportlab ships the
-                    # required CID resources internally).
+                    # 字体 STSong-Light 是简体中文标准 CID 字体，且可跨平台使用
+                    # （reportlab 内置所需 CID 资源）。
                     pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
                     if not support_chinese:
                         normal_style.fontName = "STSong-Light"
@@ -511,12 +515,12 @@ class Parser:
                 except Exception:
                     pass  # Use default fonts if Chinese font setup fails
 
-                # Build content
+                # 构建 PDF 内容。
                 story = []
 
-                # Handle markdown or plain text
+                # 处理 Markdown 或纯文本。
                 if text_path.suffix.lower() == ".md":
-                    # Handle markdown content - simplified implementation
+                    # 处理 Markdown 内容，这里采用简化实现。
                     lines = text_content.split("\n")
                     for line in lines:
                         line = line.strip()
@@ -524,7 +528,7 @@ class Parser:
                             story.append(Spacer(1, 12))
                             continue
 
-                        # Headers
+                        # 标题。
                         if line.startswith("#"):
                             level = len(line) - len(line.lstrip("#"))
                             header_text = line.lstrip("#").strip()
@@ -538,16 +542,16 @@ class Parser:
                                 )
                                 story.append(Paragraph(header_text, header_style))
                         else:
-                            # Regular text
+                            # 普通文本。
                             story.append(Paragraph(line, normal_style))
                             story.append(Spacer(1, 6))
                 else:
-                    # Handle plain text files (.txt)
+                    # 处理纯文本文件（.txt）。
                     cls.logger.info(
                         f"Processing plain text file with {len(text_content)} characters..."
                     )
 
-                    # Split text into lines and process each line
+                    # 按行拆分文本并逐行处理。
                     lines = text_content.split("\n")
                     line_count = 0
 
@@ -555,30 +559,30 @@ class Parser:
                         line = line.rstrip()
                         line_count += 1
 
-                        # Empty lines
+                        # 空行。
                         if not line.strip():
                             story.append(Spacer(1, 6))
                             continue
 
-                        # Regular text lines
-                        # Escape special characters for ReportLab
+                        # 普通文本行。
+                        # 为 ReportLab 转义特殊字符。
                         safe_line = (
                             line.replace("&", "&amp;")
                             .replace("<", "&lt;")
                             .replace(">", "&gt;")
                         )
 
-                        # Create paragraph
+                        # 创建段落。
                         story.append(Paragraph(safe_line, normal_style))
                         story.append(Spacer(1, 3))
 
                     cls.logger.info(f"Added {line_count} lines to PDF")
 
-                    # If no content was added, add a placeholder
+                    # 如果没有添加任何内容，则补一个占位段落。
                     if not story:
                         story.append(Paragraph("(Empty text file)", normal_style))
 
-                # Build PDF
+                # 生成 PDF。
                 doc.build(story)
                 cls.logger.info(
                     f"Successfully converted {text_path.name} to PDF ({pdf_path.stat().st_size / 1024:.1f} KB)"
@@ -594,7 +598,7 @@ class Parser:
                     f"Failed to convert text file {text_path.name} to PDF: {str(e)}"
                 )
 
-            # Validate the generated PDF
+            # 校验生成的 PDF。
             if not pdf_path.exists() or pdf_path.stat().st_size < 100:
                 raise RuntimeError(
                     f"PDF conversion failed for {text_path.name} - generated PDF is empty or corrupted."
@@ -619,25 +623,25 @@ class Parser:
         """
         import re
 
-        # Escape special characters for ReportLab
+        # 为 ReportLab 转义特殊字符。
         text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-        # Bold text: **text** or __text__
+        # 粗体文本：**text** 或 __text__。
         text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
         text = re.sub(r"__(.*?)__", r"<b>\1</b>", text)
 
-        # Italic text: *text* or _text_ (but not in the middle of words)
+        # 斜体文本：*text* 或 _text_（但不处理单词中间的下划线/星号）。
         text = re.sub(r"(?<!\w)\*([^*\n]+?)\*(?!\w)", r"<i>\1</i>", text)
         text = re.sub(r"(?<!\w)_([^_\n]+?)_(?!\w)", r"<i>\1</i>", text)
 
-        # Inline code: `code`
+        # 行内代码：`code`。
         text = re.sub(
             r"`([^`]+?)`",
             r'<font name="Courier" size="9" color="darkred">\1</font>',
             text,
         )
 
-        # Links: [text](url) - convert to text with URL annotation
+        # 链接：[text](url)，转换为带 URL 标注的文本。
         def link_replacer(match):
             link_text = match.group(1)
             url = match.group(2)
@@ -645,7 +649,7 @@ class Parser:
 
         text = re.sub(r"\[([^\]]+?)\]\(([^)]+?)\)", link_replacer, text)
 
-        # Strikethrough: ~~text~~
+        # 删除线：~~text~~。
         text = re.sub(r"~~(.*?)~~", r"<strike>\1</strike>", text)
 
         return text
@@ -748,7 +752,7 @@ class MineruParser(Parser):
 
     __slots__ = ()
 
-    # Class-level logger
+    # 类级别 logger。
     logger = logging.getLogger(__name__)
 
     def __init__(self) -> None:
@@ -899,10 +903,10 @@ class MineruParser(Parser):
         output_lines = []
         error_lines = []
 
-        # Handle and validate environment variables
+        # 处理并校验环境变量。
         custom_env = kwargs.pop("env", None)
 
-        # Validate env if provided
+        # 如果传入 env，则校验其类型。
         if custom_env is not None:
             if not isinstance(custom_env, dict):
                 raise TypeError(
@@ -912,7 +916,7 @@ class MineruParser(Parser):
                 if not isinstance(k, str) or not isinstance(v, str):
                     raise TypeError("env keys and values must be strings")
 
-        # Check for unsupported arguments to fail fast
+        # 检查不支持的参数，尽早失败。
         if kwargs:
             unsupported = ", ".join(kwargs.keys())
             raise TypeError(
@@ -920,11 +924,11 @@ class MineruParser(Parser):
             )
 
         try:
-            # Prepare subprocess parameters to hide console window on Windows
+            # 准备子进程参数，在 Windows 上隐藏控制台窗口。
             import threading
             from queue import Queue, Empty
 
-            # Log the command being executed
+            # 记录即将执行的命令。
             cls.logger.info(f"Executing mineru command: {' '.join(cmd)}")
 
             env = None
@@ -942,11 +946,11 @@ class MineruParser(Parser):
                 "env": env,
             }
 
-            # Hide console window on Windows
+            # 在 Windows 上隐藏控制台窗口。
             if _IS_WINDOWS:
                 subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-            # Function to read output from subprocess and add to queue
+            # 从子进程读取输出并写入队列的函数。
             def enqueue_output(pipe, queue, prefix):
                 try:
                     for line in iter(pipe.readline, ""):
@@ -956,14 +960,14 @@ class MineruParser(Parser):
                 except Exception as e:
                     queue.put((prefix, f"Error reading {prefix}: {e}"))
 
-            # Start subprocess
+            # 启动子进程。
             process = subprocess.Popen(cmd, **subprocess_kwargs)
 
-            # Create queues for stdout and stderr
+            # 为 stdout 和 stderr 创建队列。
             stdout_queue = Queue()
             stderr_queue = Queue()
 
-            # Start threads to read output
+            # 启动线程读取输出。
             stdout_thread = threading.Thread(
                 target=enqueue_output, args=(process.stdout, stdout_queue, "STDOUT")
             )
@@ -976,25 +980,25 @@ class MineruParser(Parser):
             stdout_thread.start()
             stderr_thread.start()
 
-            # Process output in real time
+            # 实时处理输出。
             start_time = time.monotonic()
 
             while process.poll() is None:
-                # Check stdout queue
+                # 检查 stdout 队列。
                 try:
                     while True:
                         prefix, line = stdout_queue.get_nowait()
                         output_lines.append(line)
-                        # Log mineru output with INFO level, prefixed with [MinerU]
+                        # 以 INFO 级别记录 MinerU 输出，并添加 [MinerU] 前缀。
                         cls.logger.info(f"[MinerU] {line}")
                 except Empty:
                     pass
 
-                # Check stderr queue
+                # 检查 stderr 队列。
                 try:
                     while True:
                         prefix, line = stderr_queue.get_nowait()
-                        # Log mineru errors with WARNING level
+                        # 以 WARNING 级别记录 MinerU 错误。
                         if "warning" in line.lower():
                             cls.logger.warning(f"[MinerU] {line}")
                         elif "error" in line.lower():
@@ -1006,11 +1010,11 @@ class MineruParser(Parser):
                 except Empty:
                     pass
 
-                # Enforce timeout — kill the process and raise if exceeded
+                # 执行超时限制：超时则杀掉进程并抛错。
                 if timeout is not None and (time.monotonic() - start_time) > timeout:
                     process.kill()
                     process.wait()
-                    # Give reader threads a moment to drain before raising
+                    # 抛错前给读取线程一点时间排空输出。
                     stdout_thread.join(timeout=1)
                     stderr_thread.join(timeout=1)
                     raise TimeoutError(
@@ -1019,10 +1023,10 @@ class MineruParser(Parser):
                         "Check your internet connection or pre-download the required models."
                     )
 
-                # Small delay to prevent busy waiting
+                # 短暂休眠，避免忙等。
                 time.sleep(0.1)
 
-            # Process any remaining output after process completion
+            # 进程结束后处理剩余输出。
             try:
                 while True:
                     prefix, line = stdout_queue.get_nowait()
@@ -1045,10 +1049,10 @@ class MineruParser(Parser):
             except Empty:
                 pass
 
-            # Wait for process to complete and get return code
+            # 等待进程结束并获取返回码。
             return_code = process.wait()
 
-            # Wait for threads to finish
+            # 等待读取线程结束。
             stdout_thread.join(timeout=5)
             stderr_thread.join(timeout=5)
 
@@ -1090,22 +1094,22 @@ class MineruParser(Parser):
         Returns:
             Tuple containing (content list JSON, Markdown text)
         """
-        # Look for the generated files
+        # 查找生成文件。
         md_file = output_dir / f"{file_stem}.md"
         json_file = output_dir / f"{file_stem}_content_list.json"
         images_base_dir = output_dir  # Base directory for images
 
         file_stem_subdir = output_dir / file_stem
         if file_stem_subdir.is_dir():
-            # Scan for actual output subdirectory instead of assuming method name
+            # 扫描实际输出子目录，而不是假定目录名一定等于解析方法名。
             found = False
             for subdir in file_stem_subdir.iterdir():
                 if not subdir.is_dir():
                     continue
-                # Check if this subdirectory contains the expected JSON output file
+                # 检查该子目录是否包含预期 JSON 输出文件。
                 candidate_json = subdir / f"{file_stem}_content_list.json"
                 if candidate_json.exists():
-                    # Found the actual output directory
+                    # 找到实际输出目录。
                     md_file = subdir / f"{file_stem}.md"
                     json_file = candidate_json
                     images_base_dir = subdir
@@ -1115,7 +1119,7 @@ class MineruParser(Parser):
                     )
                     break
 
-            # Fallback to method-based path if scanning didn't find output
+            # 扫描不到输出时，回退到基于 method 的路径。
             if not found:
                 cls.logger.debug(
                     f"No output found by scanning, falling back to method-based path: {method}"
@@ -1124,7 +1128,7 @@ class MineruParser(Parser):
                 json_file = file_stem_subdir / method / f"{file_stem}_content_list.json"
                 images_base_dir = file_stem_subdir / method
 
-        # Read markdown content
+        # 读取 Markdown 内容。
         md_content = ""
         if md_file.exists():
             try:
@@ -1133,33 +1137,34 @@ class MineruParser(Parser):
             except Exception as e:
                 cls.logger.warning(f"Could not read markdown file {md_file}: {e}")
 
-        # Read JSON content list
+        # 读取 JSON content_list。
         content_list = []
         if json_file.exists():
             try:
                 with open(json_file, "r", encoding="utf-8") as f:
                     content_list = json.load(f)
 
-                # Normalize MinerU 2.0 field names to expected names for backward compatibility.
-                # MinerU 2.0 renamed: img_caption -> image_caption, img_footnote -> image_footnote
-                # The codebase primarily uses image_caption/image_footnote with img_caption/img_footnote
-                # as fallback, but we ensure both fields exist so downstream code works regardless.
+                # 标准化 MinerU 2.0 字段名，保证向后兼容。
+                # 在 MinerU 2.0 中，img_caption 改名为 image_caption，
+                # 将 img_footnote 改名为 image_footnote。
+                # 代码主体优先使用 image_caption/image_footnote，并以旧字段作兜底；
+                # 这里确保新旧字段都存在，让下游逻辑不受版本差异影响。
                 _FIELD_ALIASES = {
-                    # MinerU 1.x name -> MinerU 2.0 name (canonical)
+                    # 从 MinerU 1.x 字段名映射到 MinerU 2.0 字段名（规范字段）。
                     "img_caption": "image_caption",
                     "img_footnote": "image_footnote",
                 }
                 for item in content_list:
                     if isinstance(item, dict):
                         for old_name, new_name in _FIELD_ALIASES.items():
-                            # If only the old field exists, copy it to the new field name
+                            # 如果只有旧字段，则复制到新字段名。
                             if old_name in item and new_name not in item:
                                 item[new_name] = item[old_name]
-                            # If only the new field exists, copy it to the old field name (for any legacy code)
+                            # 如果只有新字段，则复制到旧字段名，兼容旧逻辑。
                             elif new_name in item and old_name not in item:
                                 item[old_name] = item[new_name]
 
-                # Always fix relative paths in content_list to absolute paths
+                # 始终将 content_list 中的相对路径修正为绝对路径。
                 cls.logger.info(
                     f"Fixing image paths in {json_file} with base directory: {images_base_dir}"
                 )
@@ -1176,7 +1181,7 @@ class MineruParser(Parser):
                                     images_base_dir / img_path
                                 ).resolve()
 
-                                # Security check: ensure the image path is within the base directory
+                                # 安全检查：确保图片路径位于基准目录内。
                                 resolved_base = images_base_dir.resolve()
                                 if not absolute_img_path.is_relative_to(resolved_base):
                                     cls.logger.warning(
@@ -1216,13 +1221,12 @@ class MineruParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert to Path object for easier handling
+            # 转为 Path 对象，便于处理。
             pdf_path = Path(pdf_path)
             if not pdf_path.exists():
                 raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
 
-            # Prepare output directory — use unique subdirectory to prevent
-            # same-name file collisions when output_dir is shared (#51)
+            # 准备输出目录：使用唯一子目录，避免共享 output_dir 时同名文件冲突（#51）。
             if output_dir:
                 base_output_dir = self._unique_output_dir(output_dir, pdf_path)
             else:
@@ -1235,7 +1239,7 @@ class MineruParser(Parser):
             )
 
             try:
-                # Run mineru command
+                # 运行 MinerU 命令。
                 self._run_mineru_command(
                     input_path=mineru_input_path,
                     output_dir=mineru_output_dir,
@@ -1246,15 +1250,15 @@ class MineruParser(Parser):
 
                 self._copy_mineru_output_tree(mineru_output_dir, base_output_dir)
 
-                # Read the generated output files
-                # Map backend to expected output directory name for better compatibility
-                # MinerU 2.7.0+ uses different directory names based on backend:
+                # 读取生成的输出文件。
+                # 将 backend 映射到预期输出目录名，以提升兼容性。
+                # 在 MinerU 2.7.0+ 中，会根据 backend 使用不同目录名：
                 # - pipeline -> auto/
                 # - vlm-* -> vlm/
                 # - hybrid-* -> hybrid_auto/
-                # Note: _read_output_files() will scan subdirectories automatically,
-                # so this mapping is just for optimization and fallback
-                # Use `or ""` to handle both missing keys and explicit None values
+                # 注意：_read_output_files() 会自动扫描子目录，
+                # 因此该映射只用于优化和兜底。
+                # 使用 `or ""` 同时处理键缺失和显式 None。
                 backend = kwargs.get("backend") or ""
                 if backend.startswith("vlm-"):
                     method = "vlm"
@@ -1297,15 +1301,15 @@ class MineruParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert to Path object for easier handling
+            # 转为 Path 对象，便于处理。
             image_path = Path(image_path)
             if not image_path.exists():
                 raise FileNotFoundError(f"Image file does not exist: {image_path}")
 
-            # Supported image formats by MinerU 2.0
+            # 这里列出 MinerU 2.0 原生支持的图片格式。
             mineru_supported_formats = {".png", ".jpeg", ".jpg"}
 
-            # All supported image formats (including those we can convert)
+            # 所有支持的图片格式（包括可转换格式）。
             all_supported_formats = {
                 ".png",
                 ".jpeg",
@@ -1323,11 +1327,11 @@ class MineruParser(Parser):
                     f"Unsupported image format: {ext}. Supported formats: {', '.join(all_supported_formats)}"
                 )
 
-            # Determine the actual image file to process
+            # 确定实际要处理的图片文件。
             actual_image_path = image_path
             temp_converted_file = None
 
-            # If format is not natively supported by MinerU, convert it
+            # 如果格式不是 MinerU 原生支持格式，则先转换。
             if ext not in mineru_supported_formats:
                 self.logger.info(
                     f"Converting {ext} image to PNG for MinerU compatibility..."
@@ -1341,20 +1345,20 @@ class MineruParser(Parser):
                         "Please install it using: pip install Pillow"
                     )
 
-                # Create temporary directory for conversion
+                # 创建用于转换的临时目录。
                 temp_dir = Path(tempfile.mkdtemp())
                 temp_converted_file = temp_dir / f"{image_path.stem}_converted.png"
 
                 try:
-                    # Open and convert image
+                    # 打开并转换图片。
                     with Image.open(image_path) as img:
-                        # Handle different image modes
+                        # 处理不同图片模式。
                         if img.mode in ("RGBA", "LA", "P"):
-                            # For images with transparency or palette, convert to RGB first
+                            # 对带透明通道或调色板的图片，先转为 RGB。
                             if img.mode == "P":
                                 img = img.convert("RGBA")
 
-                            # Create white background for transparent images
+                            # 为透明图片创建白色背景。
                             background = Image.new("RGB", img.size, (255, 255, 255))
                             if img.mode == "RGBA":
                                 background.paste(
@@ -1364,10 +1368,10 @@ class MineruParser(Parser):
                                 background.paste(img)
                             img = background
                         elif img.mode not in ("RGB", "L"):
-                            # Convert other modes to RGB
+                            # 将其他模式转换为 RGB。
                             img = img.convert("RGB")
 
-                        # Save as PNG
+                        # 保存为 PNG。
                         img.save(temp_converted_file, "PNG", optimize=True)
                         self.logger.info(
                             f"Successfully converted {image_path.name} to PNG ({temp_converted_file.stat().st_size / 1024:.1f} KB)"
@@ -1382,8 +1386,7 @@ class MineruParser(Parser):
                         f"Failed to convert image {image_path.name}: {str(e)}"
                     )
 
-            # Prepare output directory — use unique subdirectory to prevent
-            # same-name file collisions when output_dir is shared (#51)
+            # 准备输出目录：使用唯一子目录，避免共享 output_dir 时同名文件冲突（#51）。
             if output_dir:
                 base_output_dir = self._unique_output_dir(output_dir, image_path)
             else:
@@ -1398,7 +1401,7 @@ class MineruParser(Parser):
             )
 
             try:
-                # Run mineru command (images are processed with OCR method)
+                # 运行 MinerU 命令（图片使用 OCR 方法处理）。
                 self._run_mineru_command(
                     input_path=mineru_input_path,
                     output_dir=mineru_output_dir,
@@ -1409,7 +1412,7 @@ class MineruParser(Parser):
 
                 self._copy_mineru_output_tree(mineru_output_dir, base_output_dir)
 
-                # Read the generated output files
+                # 读取生成的输出文件。
                 content_list, _ = self._read_output_files(
                     base_output_dir, file_stem, method="ocr"
                 )
@@ -1421,7 +1424,7 @@ class MineruParser(Parser):
             finally:
                 self._cleanup_mineru_temp_dir(mineru_temp_dir)
 
-                # Clean up temporary converted file if it was created
+                # 如创建了临时转换文件，则进行清理。
                 if temp_converted_file and temp_converted_file.exists():
                     try:
                         temp_converted_file.unlink()
@@ -1458,10 +1461,10 @@ class MineruParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert Office document to PDF using base class method
+            # 使用基类方法将 Office 文档转换为 PDF。
             pdf_path = self.convert_office_to_pdf(doc_path, output_dir)
 
-            # Parse the converted PDF
+            # 解析转换后的 PDF。
             return self.parse_pdf(
                 pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
             )
@@ -1492,10 +1495,10 @@ class MineruParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert text file to PDF using base class method
+            # 使用基类方法将文本文件转换为 PDF。
             pdf_path = self.convert_text_to_pdf(text_path, output_dir)
 
-            # Parse the converted PDF
+            # 解析转换后的 PDF。
             return self.parse_pdf(
                 pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
             )
@@ -1525,15 +1528,15 @@ class MineruParser(Parser):
         Returns:
             List[Dict[str, Any]]: List of content blocks
         """
-        # Convert to Path object
+        # 转为 Path 对象。
         file_path = Path(file_path)
         if not file_path.exists():
             raise FileNotFoundError(f"File does not exist: {file_path}")
 
-        # Get file extension
+        # 获取文件扩展名。
         ext = file_path.suffix.lower()
 
-        # Choose appropriate parser based on file type
+        # 根据文件类型选择合适的解析方法。
         if ext == ".pdf":
             return self.parse_pdf(file_path, output_dir, method, lang, **kwargs)
         elif ext in self.IMAGE_FORMATS:
@@ -1547,7 +1550,7 @@ class MineruParser(Parser):
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
         else:
-            # For unsupported file types, try as PDF
+            # 不支持的文件类型尝试按 PDF 解析。
             self.logger.warning(
                 f"Warning: Unsupported file extension '{ext}', "
                 f"attempting to parse as PDF"
@@ -1562,7 +1565,7 @@ class MineruParser(Parser):
             bool: True if installation is valid, False otherwise
         """
         try:
-            # Prepare subprocess parameters to hide console window on Windows
+            # 准备子进程参数，在 Windows 上隐藏控制台窗口。
             subprocess_kwargs = {
                 "capture_output": True,
                 "text": True,
@@ -1571,7 +1574,7 @@ class MineruParser(Parser):
                 "errors": "ignore",
             }
 
-            # Hide console window on Windows
+            # 在 Windows 上隐藏控制台窗口。
             if _IS_WINDOWS:
                 subprocess_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
@@ -1627,17 +1630,16 @@ class DoclingParser(Parser):
     duplicating Docling model loads on first use.
     """
 
-    # Define Docling-specific formats
+    # 定义 Docling 专用格式集合。
     HTML_FORMATS = {".html", ".htm", ".xhtml"}
 
     def __init__(self) -> None:
         """Initialize DoclingParser"""
         super().__init__()
-        # Cache of DocumentConverter instances keyed by pipeline-option tuple,
-        # so that loaded layout/OCR/table models are reused across calls.
-        # The lock guards concurrent first-use from creating duplicate
-        # converters (and re-loading models) when the same DoclingParser
-        # instance is shared across threads.
+        # 按 pipeline 选项元组缓存 DocumentConverter 实例，
+        # 以便在多次调用之间复用已加载的版面/OCR/表格模型。
+        # 当同一个 DoclingParser 实例跨线程共享时，该锁可避免并发首次使用
+        # 创建重复 converter 并重复加载模型。
         self._converter_cache: Dict[Tuple, Any] = {}
         self._converter_cache_lock = threading.Lock()
 
@@ -1663,15 +1665,14 @@ class DoclingParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert to Path object for easier handling
+            # 转为 Path 对象，便于处理。
             pdf_path = Path(pdf_path)
             if not pdf_path.exists():
                 raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
 
             name_without_suff = pdf_path.stem
 
-            # Prepare output directory — use unique subdirectory to prevent
-            # same-name file collisions when output_dir is shared (#51)
+            # 准备输出目录：使用唯一子目录，避免共享 output_dir 时同名文件冲突（#51）。
             if output_dir:
                 base_output_dir = self._unique_output_dir(output_dir, pdf_path)
             else:
@@ -1679,8 +1680,8 @@ class DoclingParser(Parser):
 
             base_output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Parse via the Docling Python API and convert directly from the
-            # in-memory dict, bypassing the JSON disk round-trip.
+            # 通过 Docling Python API 解析，并直接从内存 dict 转换，
+            # 避免 JSON 磁盘往返。
             doc_dict = self._run_docling_python(
                 input_path=pdf_path,
                 output_dir=base_output_dir,
@@ -1721,20 +1722,20 @@ class DoclingParser(Parser):
         downloaded_temp_file = None
 
         try:
-            # Check if input is a URL
+            # 检查输入是否为 URL。
             if self._is_url(file_path):
                 file_path = self._download_file(file_path)
                 downloaded_temp_file = file_path
 
-            # Convert to Path object
+            # 转为 Path 对象。
             file_path = Path(file_path)
             if not file_path.exists():
                 raise FileNotFoundError(f"File does not exist: {file_path}")
 
-            # Get file extension
+            # 获取文件扩展名。
             ext = file_path.suffix.lower()
 
-            # Choose appropriate parser based on file type
+            # 根据文件类型选择合适的解析方法。
             if ext == ".pdf":
                 return self.parse_pdf(file_path, output_dir, method, lang, **kwargs)
             elif ext in self.OFFICE_FORMATS:
@@ -1748,7 +1749,7 @@ class DoclingParser(Parser):
                     f"and HTML formats ({', '.join(self.HTML_FORMATS)})"
                 )
         finally:
-            # Clean up temporary file if we downloaded one
+            # 如果下载了临时文件，则进行清理。
             if downloaded_temp_file and downloaded_temp_file.exists():
                 try:
                     downloaded_temp_file.unlink()
@@ -1786,9 +1787,8 @@ class DoclingParser(Parser):
         artifacts_path = kwargs.get("artifacts_path")
 
         cache_key = (table_mode, do_tables, do_ocr, artifacts_path)
-        # Fast path: snapshot read outside the lock (dict reads are atomic in
-        # CPython for hashable keys) so the common cache-hit case stays
-        # contention-free.
+        # 快速路径：在锁外读取快照（CPython 中可哈希键的 dict 读取是原子的），
+        # 让常见缓存命中场景避免锁竞争。
         cached = self._converter_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -1810,18 +1810,17 @@ class DoclingParser(Parser):
         if artifacts_path and hasattr(pipeline_options, "artifacts_path"):
             pipeline_options.artifacts_path = artifacts_path
 
-        # Ask Docling to embed picture bytes in the exported dict so that
-        # `read_from_block` can extract them from `block["image"]["uri"]`
-        # without a second pass over the source document.
+        # 要求 Docling 在导出的 dict 中嵌入图片字节，
+        # 这样 `read_from_block` 可直接从 `block["image"]["uri"]` 提取图片，
+        # 无需第二次遍历源文档。
         if hasattr(pipeline_options, "generate_picture_images"):
             pipeline_options.generate_picture_images = True
         if hasattr(pipeline_options, "images_scale"):
             pipeline_options.images_scale = 2.0
 
-        # Slow path: serialize converter construction so that concurrent
-        # first-use against the same cache_key doesn't load Docling's models
-        # twice. We re-check the cache under the lock to avoid a double build
-        # when two threads race past the fast-path check above.
+        # 慢速路径：串行化 converter 构造，避免同一个 cache_key 的并发首次使用
+        # 重复加载 Docling 模型。进入锁后再次检查缓存，避免两个线程同时越过
+        # 上面的快速路径检查后重复构建。
         with self._converter_cache_lock:
             cached = self._converter_cache.get(cache_key)
             if cached is not None:
@@ -1867,9 +1866,8 @@ class DoclingParser(Parser):
         file_output_dir = Path(output_dir) / file_stem / "docling"
         file_output_dir.mkdir(parents=True, exist_ok=True)
 
-        # The legacy CLI path accepted an `env` mapping. Validate it for type
-        # compatibility but otherwise drop it: the Python API does not need
-        # subprocess environment overrides.
+        # 旧 CLI 路径接受 `env` 映射。这里为了类型兼容先校验它，
+        # 但随后丢弃：Python API 不需要子进程环境变量覆盖。
         custom_env = kwargs.pop("env", None)
         if custom_env is not None:
             if not isinstance(custom_env, dict):
@@ -1905,10 +1903,8 @@ class DoclingParser(Parser):
             self.logger.error(f"Failed to export Docling document to dict: {e}")
             raise
 
-        # Persist JSON + Markdown artifacts on disk to preserve the file layout
-        # produced by the previous CLI-based implementation. Failures here are
-        # logged but do not abort parsing, since callers only require the
-        # in-memory dict.
+        # 将 JSON + Markdown 产物持久化到磁盘，以保留旧 CLI 实现产生的文件布局。
+        # 此处失败只记录日志，不中止解析，因为调用方只依赖内存 dict。
         json_path = file_output_dir / f"{file_stem}.json"
         try:
             with open(json_path, "w", encoding="utf-8") as f:
@@ -1951,7 +1947,7 @@ class DoclingParser(Parser):
             for member in members:
                 cnt += 1
                 member_tag = member["$ref"]
-                # JSON References follow the form "#/<type>/<index>" (e.g. "#/body/0")
+                # 这里的 JSON Reference 形如 "#/<type>/<index>"（例如 "#/body/0"）。
                 ref_parts = member_tag.split("/")
                 if len(ref_parts) < 3:
                     self.logger.warning(
@@ -1998,11 +1994,11 @@ class DoclingParser(Parser):
         elif type == "pictures":
             try:
                 base64_uri = block["image"]["uri"]
-                # base64 data URIs have the form "data:<mime>;base64,<data>"
-                # but some exporters may omit the prefix
+                # 这里的 base64 data URI 形如 "data:<mime>;base64,<data>"，
+                # 但某些导出器可能省略前缀。
                 parts = base64_uri.split(",", 1)
                 base64_str = parts[1] if len(parts) == 2 else parts[0]
-                # Create images directory within the docling subdirectory
+                # 在 docling 子目录中创建图片目录。
                 image_dir = output_dir / "images"
                 image_dir.mkdir(parents=True, exist_ok=True)  # Ensure directory exists
                 image_path = image_dir / f"image_{num}.png"
@@ -2062,7 +2058,7 @@ class DoclingParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert to Path object
+            # 转为 Path 对象。
             doc_path = Path(doc_path)
             if not doc_path.exists():
                 raise FileNotFoundError(f"Document file does not exist: {doc_path}")
@@ -2072,8 +2068,7 @@ class DoclingParser(Parser):
 
             name_without_suff = doc_path.stem
 
-            # Prepare output directory — use unique subdirectory to prevent
-            # same-name file collisions when output_dir is shared (#51)
+            # 准备输出目录：使用唯一子目录，避免共享 output_dir 时同名文件冲突（#51）。
             if output_dir:
                 base_output_dir = self._unique_output_dir(output_dir, doc_path)
             else:
@@ -2119,7 +2114,7 @@ class DoclingParser(Parser):
             List[Dict[str, Any]]: List of content blocks
         """
         try:
-            # Convert to Path object
+            # 转为 Path 对象。
             html_path = Path(html_path)
             if not html_path.exists():
                 raise FileNotFoundError(f"HTML file does not exist: {html_path}")
@@ -2129,8 +2124,7 @@ class DoclingParser(Parser):
 
             name_without_suff = html_path.stem
 
-            # Prepare output directory — use unique subdirectory to prevent
-            # same-name file collisions when output_dir is shared (#51)
+            # 准备输出目录：使用唯一子目录，避免共享 output_dir 时同名文件冲突（#51）。
             if output_dir:
                 base_output_dir = self._unique_output_dir(output_dir, html_path)
             else:
@@ -2274,8 +2268,7 @@ class PaddleOCRParser(Parser):
                         else:
                             visit(item)
 
-                # Avoid double-visiting keys we already handled above; this prevents
-                # accidental duplication without content-level deduplication.
+                # 避免重复访问上面已经处理过的键；这样无需做内容级去重也能防止意外重复。
                 for key, value in node.items():
                     if key in {"rec_texts", "text", "texts"}:
                         continue
@@ -2415,7 +2408,7 @@ class PaddleOCRParser(Parser):
                         {"type": "text", "text": text, "page_idx": int(page_idx)}
                     )
         finally:
-            # Ensure we promptly release PDF handles even if OCR fails mid-stream.
+            # 即使 OCR 中途失败，也要及时释放 PDF 句柄。
             close = getattr(page_inputs, "close", None)
             if callable(close):
                 close()
@@ -2510,6 +2503,7 @@ class PaddleOCRParser(Parser):
 
 def _normalize_parser_name(name: str) -> str:
     """Normalize and validate a parser name for registry APIs."""
+    # 注册表中的解析器名统一小写去空白，避免 " MinerU " 之类输入造成重复键。
     if not isinstance(name, str):
         raise TypeError(
             f"parser name must be a non-empty string, got {type(name).__name__}"
@@ -2520,7 +2514,7 @@ def _normalize_parser_name(name: str) -> str:
     return normalized
 
 
-# Custom parser registry for Bring-Your-Own-Parser support (see #151)
+# 自定义解析器注册表：支持用户在进程内接入自己的 Parser 子类。
 _CUSTOM_PARSERS: Dict[str, type] = {}
 
 
@@ -2556,7 +2550,7 @@ def register_parser(name: str, parser_class: type) -> None:
 
             def parse_pdf(self, pdf_path, output_dir="./output", method="auto", **kw):
                 import marker
-                # ... your implementation ...
+                # ... 你的实现 ...
                 return content_list
 
             def parse_document(self, file_path, output_dir="./output", method="auto", **kw):
@@ -2564,11 +2558,13 @@ def register_parser(name: str, parser_class: type) -> None:
 
         register_parser("marker", MarkerParser)
     """
+    # 注册前先校验名称和类型，保证 get_parser 返回的一定是 Parser 实例。
     normalized_name = _normalize_parser_name(name)
     if not isinstance(parser_class, type) or not issubclass(parser_class, Parser):
         raise TypeError(
             f"parser_class must be a subclass of Parser, got {parser_class!r}"
         )
+    # 内置解析器名称不可覆盖，避免第三方注册改变默认行为。
     _BUILTIN_NAMES = {"mineru", "docling", "paddleocr"}
     if normalized_name in _BUILTIN_NAMES:
         raise ValueError(
@@ -2606,6 +2602,7 @@ def list_parsers() -> Dict[str, str]:
         Dict mapping parser name to the fully-qualified class name.
         Includes both built-in and custom parsers.
     """
+    # 同时返回内置和自定义解析器，便于 CLI/调试界面展示当前可用能力。
     result: Dict[str, str] = {
         "mineru": "MineruParser",
         "docling": "DoclingParser",
@@ -2640,6 +2637,7 @@ def get_parser(parser_type: str) -> Parser:
     Raises:
         ValueError: If the parser name is not recognized.
     """
+    # 默认使用 MinerU；自定义解析器在内置解析器之后查找。
     parser_name = (parser_type or "mineru").strip().lower()
     if parser_name == "mineru":
         return MineruParser()
@@ -2647,7 +2645,7 @@ def get_parser(parser_type: str) -> Parser:
         return DoclingParser()
     if parser_name == "paddleocr":
         return PaddleOCRParser()
-    # Check custom parser registry
+    # 检查用户在当前 Python 进程内注册的解析器。
     if parser_name in _CUSTOM_PARSERS:
         return _CUSTOM_PARSERS[parser_name]()
     raise ValueError(
@@ -2737,7 +2735,7 @@ def main():
 
     args = parser.parse_args()
 
-    # Check installation if requested
+    # --check 只验证依赖是否可用，不执行实际解析。
     if args.check:
         doc_parser = get_parser(args.parser)
         if doc_parser.check_installation():
@@ -2748,7 +2746,7 @@ def main():
             return 1
 
     try:
-        # Parse the document
+        # 命令行入口按 parser 名称取实例，再把命令行参数透传到解析器。
         doc_parser = get_parser(args.parser)
         content_list = doc_parser.parse_document(
             file_path=args.file_path,
@@ -2766,12 +2764,12 @@ def main():
         print(f"✅ Successfully parsed: {args.file_path}")
         print(f"📊 Extracted {len(content_list)} content blocks")
 
-        # Display statistics if requested
+        # 统计模式按 content_list 的 type 字段输出解析结果分布。
         if args.stats:
             print("\n📈 Document Statistics:")
             print(f"Total content blocks: {len(content_list)}")
 
-            # Count different types of content
+            # 统计不同内容类型。
             content_types = {}
             for item in content_list:
                 if isinstance(item, dict):

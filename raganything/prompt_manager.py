@@ -8,10 +8,10 @@ Usage (process-global switch)::
 
     from raganything.prompt_manager import set_prompt_language, get_prompt_language
 
-    # Switch all prompts in this process to Chinese
+    # 将当前进程中的全部提示词切换为中文。
     set_prompt_language("zh")
 
-    # Switch back to English (default)
+    # 切回英文（默认语言）。
     set_prompt_language("en")
 """
 
@@ -25,18 +25,18 @@ from raganything.prompt import PROMPTS
 
 logger = logging.getLogger(__name__)
 
-# Store the original English prompts as the canonical fallback
+# 保存原始英文提示词，作为规范兜底版本。
 _ENGLISH_PROMPTS: Dict[str, Any] = PROMPTS.snapshot()
 
-# Registry of available prompt languages
+# 可用提示词语言注册表。
 _PROMPT_LANGUAGES: Dict[str, Dict[str, Any]] = {
     "en": _ENGLISH_PROMPTS,
 }
 
-# Current active language
+# 当前启用的语言。
 _current_language: str = "en"
 
-# Lock to make updates to PROMPTS atomic under concurrent access
+# 用锁保证并发场景下 PROMPTS 更新是原子的。
 _PROMPTS_LOCK = threading.RLock()
 
 
@@ -99,7 +99,7 @@ def set_prompt_language(language: str) -> None:
 
     lang = _normalize_language_code(language)
 
-    # Try lazy-loading if not already registered
+    # 尚未注册时尝试懒加载。
     if lang not in _PROMPT_LANGUAGES:
         loaded = _lazy_load_language(lang)
         if loaded:
@@ -114,9 +114,8 @@ def set_prompt_language(language: str) -> None:
 
     target_prompts = _PROMPT_LANGUAGES[lang]
 
-    # Compute the resolved prompt set first, then atomically swap the active
-    # prompt snapshot under a lock so readers never observe a cleared/partial
-    # dictionary.
+    # 先计算完整提示词集合，再在锁内原子替换当前快照，
+    # 避免读线程观察到被清空或只更新了一半的字典。
     resolved: Dict[str, Any] = {}
     for key in _ENGLISH_PROMPTS:
         if key in target_prompts:
@@ -151,6 +150,6 @@ def get_available_languages() -> list[str]:
     Note: Languages that can be lazily loaded (like 'zh') may not appear
     here until they are first used or explicitly registered.
     """
-    # Include known lazy-loadable languages
+    # 包含已知可懒加载的语言。
     all_langs = set(_PROMPT_LANGUAGES.keys()) | {"zh"}
     return sorted(all_langs)

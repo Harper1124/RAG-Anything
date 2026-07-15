@@ -91,13 +91,13 @@ class BatchParser:
         self.timeout_per_file = timeout_per_file
         self.logger = logging.getLogger(__name__)
 
-        # Initialize parser
+        # 初始化解析器。
         try:
             self.parser = get_parser(parser_type)
         except ValueError as exc:
             raise ValueError(f"Unsupported parser type: {parser_type}") from exc
 
-        # Check parser installation (optional)
+        # 按需检查解析器安装状态。
         if not skip_installation_check:
             if not self.parser.check_installation():
                 self.logger.warning(
@@ -105,7 +105,7 @@ class BatchParser:
                     f"This may be due to package conflicts. "
                     f"Use skip_installation_check=True to bypass this check."
                 )
-                # Don't raise an error, just warn - the parser might still work
+                # 不直接抛错，只记录警告；解析器后续仍可能可用。
 
     def get_supported_extensions(self) -> List[str]:
         """Get list of supported file extensions"""
@@ -143,7 +143,7 @@ class BatchParser:
 
             elif path.is_dir():
                 if recursive:
-                    # Recursively find all files
+                    # 递归查找所有文件。
                     for file_path in path.rglob("*"):
                         if (
                             file_path.is_file()
@@ -151,7 +151,7 @@ class BatchParser:
                         ):
                             supported_files.append(str(file_path))
                 else:
-                    # Only files in the directory (not subdirectories)
+                    # 只查找当前目录中的文件，不进入子目录。
                     for file_path in path.glob("*"):
                         if (
                             file_path.is_file()
@@ -182,12 +182,12 @@ class BatchParser:
         try:
             start_time = time.time()
 
-            # Create file-specific output directory
+            # 为当前文件创建独立输出目录。
             file_name = Path(file_path).stem
             file_output_dir = Path(output_dir) / file_name
             file_output_dir.mkdir(parents=True, exist_ok=True)
 
-            # Parse the document
+            # 解析文档。
             content_list = self.parser.parse_document(
                 file_path=file_path,
                 output_dir=str(file_output_dir),
@@ -250,9 +250,8 @@ class BatchParser:
             "updated_at": time.time(),
             "files": manifest,
         }
-        # Write to a uniquely named temp file in the same directory before the
-        # atomic replace. A fixed ".tmp" name would let two concurrent batches
-        # writing to the same output_dir clobber each other's half-written temp.
+        # 先写入同目录下的唯一临时文件，再原子替换目标文件。
+        # 固定的 ".tmp" 名称会让两个并发批次在同一 output_dir 中互相覆盖半写入文件。
         fd, temp_name = tempfile.mkstemp(
             dir=str(manifest_path.parent),
             prefix=".raganything_batch_manifest.",
@@ -306,9 +305,8 @@ class BatchParser:
             try:
                 metadata = self._file_metadata(file_path)
             except OSError as exc:
-                # File vanished or became unreadable between discovery and the
-                # incremental scan. Treat it as changed so the normal per-file
-                # error path handles it instead of aborting the whole batch.
+                # 文件在发现阶段和增量扫描之间消失或变得不可读。
+                # 将其视为已变化，让常规单文件错误路径处理，而不是中止整批任务。
                 self.logger.warning(
                     f"Could not read {file_path} for incremental scan: {exc}"
                 )
@@ -318,8 +316,7 @@ class BatchParser:
             manifest_key = metadata["path"]
             previous = manifest.get(manifest_key)
 
-            # Fast path: if size and mtime match a previous run, trust the
-            # stored signature and skip re-hashing the file entirely.
+            # 快速路径：如果大小和 mtime 与上次运行一致，信任已存签名并跳过重新哈希。
             if (
                 isinstance(previous, dict)
                 and previous.get("size") == metadata["size"]
@@ -330,8 +327,7 @@ class BatchParser:
                 skipped_files.append(file_path)
                 continue
 
-            # Metadata differs (or the file is new/unrecorded): hash to build a
-            # full signature and compare content.
+            # 元数据不同（或文件是新的/未记录的）时，重新哈希生成完整签名并比较内容。
             try:
                 metadata["md5"] = self._compute_md5(file_path)
             except OSError as exc:
@@ -378,7 +374,7 @@ class BatchParser:
         """
         start_time = time.time()
 
-        # Filter to supported files
+        # 过滤出支持的文件。
         supported_files = self.filter_supported_files(file_paths, recursive)
 
         if not supported_files:
@@ -395,7 +391,7 @@ class BatchParser:
 
         self.logger.info(f"Found {len(supported_files)} files to process")
 
-        # Create output directory before reading/writing the incremental manifest
+        # 读写增量清单前先创建输出目录。
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
@@ -428,12 +424,12 @@ class BatchParser:
                 skipped_files=skipped_files,
             )
 
-        # Process files in parallel
+        # 并行处理文件。
         successful_files = []
         failed_files = []
         errors = {}
 
-        # Create progress bar if requested
+        # 按需创建进度条。
         pbar = None
         if self.show_progress:
             pbar = tqdm(
@@ -445,7 +441,7 @@ class BatchParser:
         future_to_file = {}
         try:
             with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-                # Submit all tasks
+                # 提交所有任务。
                 future_to_file = {
                     executor.submit(
                         self.process_single_file,
@@ -457,7 +453,7 @@ class BatchParser:
                     for file_path in files_to_process
                 }
 
-                # Process completed tasks
+                # 处理已完成的任务。
                 for future in as_completed(
                     future_to_file, timeout=self.timeout_per_file
                 ):
@@ -474,7 +470,7 @@ class BatchParser:
 
         except Exception as e:
             self.logger.error(f"Batch processing failed: {str(e)}")
-            # Mark remaining files as failed
+            # 将剩余文件标记为失败。
             for future in future_to_file:
                 if not future.done():
                     file_path = future_to_file[future]
@@ -496,7 +492,7 @@ class BatchParser:
 
         processing_time = time.time() - start_time
 
-        # Create result
+        # 创建结果对象。
         result = BatchProcessingResult(
             successful_files=successful_files,
             failed_files=failed_files,
@@ -508,7 +504,7 @@ class BatchParser:
             skipped_files=skipped_files,
         )
 
-        # Log summary
+        # 记录汇总信息。
         self.logger.info(result.summary())
 
         return result
@@ -538,7 +534,7 @@ class BatchParser:
         Returns:
             BatchProcessingResult with processing statistics
         """
-        # Run the sync version in a thread pool
+        # 在线程池中运行同步版本。
         loop = asyncio.get_event_loop()
         process_func = partial(
             self.process_batch,
@@ -605,14 +601,14 @@ def main():
 
     args = parser.parse_args()
 
-    # Configure logging
+    # 配置日志。
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
     try:
-        # Create batch parser
+        # 创建批处理解析器。
         batch_parser = BatchParser(
             parser_type=args.parser,
             max_workers=args.workers,
@@ -620,7 +616,7 @@ def main():
             timeout_per_file=args.timeout,
         )
 
-        # Process files
+        # 处理文件。
         result = batch_parser.process_batch(
             file_paths=args.paths,
             output_dir=args.output,
@@ -630,7 +626,7 @@ def main():
             incremental=args.incremental,
         )
 
-        # Print summary
+        # 打印汇总信息。
         print("\n" + result.summary())
 
         if args.dry_run:
@@ -645,7 +641,7 @@ def main():
                 for file_path in result.skipped_files:
                     print(f"  - {file_path}")
 
-        # Exit with error code if any files failed
+        # 如有文件失败，以错误码退出。
         if result.failed_files:
             return 1
 

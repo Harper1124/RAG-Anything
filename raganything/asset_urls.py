@@ -19,16 +19,15 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# content_list fields that hold filesystem paths to raster or figure assets
+# 保存栅格图或图形资源本地路径的 content_list 字段。
 MEDIA_PATH_FIELDS: tuple[str, ...] = (
     "img_path",
     "table_img_path",
     "equation_img_path",
 )
 
-# Track which misconfiguration shape we have already warned about so we don't
-# spam the log once per content_list item. Reset whenever the env state goes
-# back to either "fully unset" or "fully set".
+# 记录已经警告过的错误配置形态，避免每个 content_list 条目都刷一条日志。
+# 当环境变量恢复为“全部未设置”或“全部已设置”时再重置该记录。
 _MISCONFIG_WARNED: set[str] = set()
 
 

@@ -4,6 +4,9 @@ Batch processing functionality for RAGAnything
 Contains methods for processing multiple documents in batch mode
 """
 
+# 中文导读：这个模块提供文件夹/多文件批处理能力，负责收集目标文件、
+# 控制并发、调用解析器批处理，并可继续把成功解析的文件写入 RAG。
+
 import asyncio
 import logging
 from pathlib import Path
@@ -19,16 +22,16 @@ if TYPE_CHECKING:
 class BatchMixin:
     """BatchMixin class containing batch processing functionality for RAGAnything"""
 
-    # Type hints for mixin attributes (will be available when mixed into RAGAnything)
+    # 混入类属性类型提示；混入 RAGAnything 后由主类提供实际属性。
     config: "RAGAnythingConfig"
     logger: logging.Logger
 
-    # Type hints for methods that will be available from other mixins
+    # 其他 mixin/主类会提供的方法类型提示。
     async def _ensure_lightrag_initialized(self) -> None: ...
     async def process_document_complete(self, file_path: str, **kwargs) -> None: ...
 
     # ==========================================
-    # ORIGINAL BATCH PROCESSING METHOD (RESTORED)
+    # 原始批处理方法（已恢复）
     # ==========================================
 
     async def process_folder_complete(
@@ -76,12 +79,12 @@ class BatchMixin:
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
             )
 
-        # Get all files in the folder
+        # 先确认目录存在，再根据扩展名和 recursive 配置收集待处理文件。
         folder_path_obj = Path(folder_path)
         if not folder_path_obj.exists():
             raise FileNotFoundError(f"Folder not found: {folder_path}")
 
-        # Collect files based on supported extensions
+        # 逐个扩展名 glob，保持与配置中的 supported_file_extensions 对齐。
         files_to_process = []
         for file_ext in file_extensions:
             if recursive:
@@ -98,16 +101,17 @@ class BatchMixin:
             f"Found {len(files_to_process)} files to process in {folder_path}"
         )
 
-        # Create output directory if it doesn't exist
+        # 输出目录不存在时创建。
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
-        # Process files with controlled concurrency
+        # 用信号量限制并发文件数，避免同时启动太多解析任务。
         semaphore = asyncio.Semaphore(max_workers)
         tasks = []
 
         async def process_single_file(file_path: Path):
             async with semaphore:
+                # 子目录文件使用相对目录作为输出子路径，避免同名文件互相覆盖。
                 is_in_subdir = (
                     lambda file_path, dir_path: (
                         len(file_path.relative_to(dir_path).parents) > 1
@@ -139,15 +143,15 @@ class BatchMixin:
                     self.logger.error(f"Failed to process {file_path}: {str(e)}")
                     return False, str(file_path), str(e)
 
-        # Create tasks for all files
+        # 为每个文件创建任务，实际并发度由上面的 semaphore 控制。
         for file_path in files_to_process:
             task = asyncio.create_task(process_single_file(file_path))
             tasks.append(task)
 
-        # Wait for all tasks to complete
+        # 设置 return_exceptions=True，保证单个文件失败不会取消整批任务。
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Process results
+        # 汇总成功/失败结果，便于日志输出和上层判断批处理质量。
         successful_files = []
         failed_files = []
         for result in results:
@@ -160,7 +164,7 @@ class BatchMixin:
                 else:
                     failed_files.append((file_path, error))
 
-        # Display statistics if requested
+        # 按需输出批处理统计信息。
         if display_stats:
             self.logger.info("Processing complete!")
             self.logger.info(f"  Successful: {len(successful_files)} files")
@@ -171,7 +175,7 @@ class BatchMixin:
                     self.logger.warning(f"  - {file_path}: {error}")
 
     # ==========================================
-    # NEW ENHANCED BATCH PROCESSING METHODS
+    # 新增增强版批处理方法
     # ==========================================
 
     def process_documents_batch(
@@ -201,7 +205,7 @@ class BatchMixin:
         Returns:
             BatchProcessingResult: Results of the batch processing
         """
-        # Use config defaults if not specified
+        # 未传入的批处理参数回落到全局配置，保持单文件和多文件行为一致。
         if output_dir is None:
             output_dir = self.config.parser_output_dir
         if parse_method is None:
@@ -211,7 +215,7 @@ class BatchMixin:
         if recursive is None:
             recursive = self.config.recursive_folder_processing
 
-        # Create batch parser
+        # 批处理解析器只负责“批量解析”；是否写入 RAG 由更高层方法决定。
         batch_parser = BatchParser(
             parser_type=self.config.parser,
             max_workers=max_workers,
@@ -219,7 +223,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch
+        # 返回 BatchProcessingResult，包含成功、失败、耗时等统计信息。
         return batch_parser.process_batch(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -256,7 +260,7 @@ class BatchMixin:
         Returns:
             BatchProcessingResult: Results of the batch processing
         """
-        # Use config defaults if not specified
+        # 异步版本与同步版本保持相同默认值和 BatchParser 配置。
         if output_dir is None:
             output_dir = self.config.parser_output_dir
         if parse_method is None:
@@ -266,7 +270,7 @@ class BatchMixin:
         if recursive is None:
             recursive = self.config.recursive_folder_processing
 
-        # Create batch parser
+        # 解析器本身支持异步批处理时，直接复用它的 async 接口。
         batch_parser = BatchParser(
             parser_type=self.config.parser,
             max_workers=max_workers,
@@ -274,7 +278,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch asynchronously
+        # 异步执行批处理解析。
         return await batch_parser.process_batch_async(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -353,7 +357,7 @@ class BatchMixin:
                 file_count=total_files,
             )
 
-        # Use config defaults if not specified
+        # 组合流程的第一步仍先解析；未传值时使用配置默认值。
         if output_dir is None:
             output_dir = self.config.parser_output_dir
         if parse_method is None:
@@ -365,7 +369,7 @@ class BatchMixin:
 
         self.logger.info("Starting batch processing with RAG integration")
 
-        # Step 1: Parse documents in batch
+        # 第一步：批量解析所有文件，失败文件只记录在 parse_result 中。
         parse_result = self.process_documents_batch(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -377,15 +381,14 @@ class BatchMixin:
             **kwargs,
         )
 
-        # Step 2: Process with RAG
-        # Initialize RAG system
+        # 第二步：初始化 RAG，再把解析成功的文件逐个写入索引和图谱。
         init_result = await self._ensure_lightrag_initialized()
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
             )
 
-        # Then, process each successful file with RAG
+        # 然后将每个解析成功的文件写入 RAG。
         rag_results = {}
 
         if parse_result.successful_files:
@@ -393,10 +396,10 @@ class BatchMixin:
                 f"Processing {len(parse_result.successful_files)} files with RAG"
             )
 
-            # Process files with RAG (this could be parallelized in the future)
+            # 目前 RAG 入库逐个执行，避免多个文件同时写图谱/状态带来竞态。
             for file_path in parse_result.successful_files:
                 try:
-                    # Process the successfully parsed file with RAG
+                    # 对解析成功的文件执行完整入库流程。
                     await self.process_document_complete(
                         file_path,
                         output_dir=output_dir,
@@ -404,8 +407,7 @@ class BatchMixin:
                         **kwargs,
                     )
 
-                    # Get some statistics about the processed content
-                    # This would require additional tracking in the RAG system
+                    # 这里可扩展处理后内容统计；需要 RAG 系统额外记录数据。
                     rag_results[file_path] = {"status": "success", "processed": True}
 
                 except Exception as e:

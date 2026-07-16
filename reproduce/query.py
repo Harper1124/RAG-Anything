@@ -97,6 +97,8 @@ async def process_with_rag(
     output_dir: str,
     api_key: str,
     base_url: str = None,
+    embedding_api_key: str = None,
+    embedding_base_url: str = None,
     working_dir: str = None,
     parser: str = None,
 ):
@@ -195,11 +197,8 @@ async def process_with_rag(
             func=partial(
                 openai_embed.func,
                 model=embedding_model,
-                api_key=os.getenv("EMBEDDING_BINDING_API_KEY", "ollama"),
-                base_url=os.getenv(
-                    "EMBEDDING_BINDING_HOST",
-                    "http://127.0.0.1:11444/v1",
-                ),
+                api_key=embedding_api_key or api_key,
+                base_url=embedding_base_url or base_url,
             ),
         )
         from functools import partial
@@ -303,6 +302,16 @@ def main():
         help="Optional base URL for API",
     )
     parser.add_argument(
+        "--embedding-api-key",
+        default=os.getenv("EMBEDDING_BINDING_API_KEY"),
+        help="Embedding API key (defaults to EMBEDDING_BINDING_API_KEY, then --api-key)",
+    )
+    parser.add_argument(
+        "--embedding-base-url",
+        default=os.getenv("EMBEDDING_BINDING_HOST"),
+        help="Embedding base URL (defaults to EMBEDDING_BINDING_HOST, then --base-url)",
+    )
+    parser.add_argument(
         "--parser",
         default=os.getenv("PARSER", "mineru"),
         help="Optional base URL for API",
@@ -327,6 +336,8 @@ def main():
             args.output,
             args.api_key,
             args.base_url,
+            args.embedding_api_key,
+            args.embedding_base_url,
             args.working_dir,
             args.parser,
         )

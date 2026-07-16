@@ -38,6 +38,7 @@ import tempfile
 import threading
 import logging
 import time
+import re
 import urllib.parse
 import urllib.request
 import shutil
@@ -55,6 +56,20 @@ from typing import (
 from raganything.asset_urls import attach_public_media_urls
 
 _IS_WINDOWS: bool = platform.system() == "Windows"
+
+
+def _is_error_log_line(line: str) -> bool:
+    """Return True only for real error-level log lines.
+
+    MinerU may write normal INFO messages to stderr, and dataset file names can
+    contain words such as "terrorism". A loose substring check for "error" would
+    misclassify those successful runs as failures.
+    """
+    stripped = line.strip()
+    return bool(
+        re.search(r"(^|\s|\|)ERROR(\s|\||:)", stripped, re.IGNORECASE)
+        or stripped.startswith(("Traceback (most recent call last):", "Exception:"))
+    )
 
 
 class MineruExecutionError(Exception):
@@ -1001,7 +1016,7 @@ class MineruParser(Parser):
                         # 以 WARNING 级别记录 MinerU 错误。
                         if "warning" in line.lower():
                             cls.logger.warning(f"[MinerU] {line}")
-                        elif "error" in line.lower():
+                        elif _is_error_log_line(line):
                             cls.logger.error(f"[MinerU] {line}")
                             error_message = line.split("\n")[0]
                             error_lines.append(error_message)
@@ -1040,7 +1055,7 @@ class MineruParser(Parser):
                     prefix, line = stderr_queue.get_nowait()
                     if "warning" in line.lower():
                         cls.logger.warning(f"[MinerU] {line}")
-                    elif "error" in line.lower():
+                    elif _is_error_log_line(line):
                         cls.logger.error(f"[MinerU] {line}")
                         error_message = line.split("\n")[0]
                         error_lines.append(error_message)

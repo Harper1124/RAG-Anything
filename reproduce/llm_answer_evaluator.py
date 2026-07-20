@@ -24,6 +24,10 @@ from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=".env", override=False)
 
+MMLONGBENCH_EXTRACTION_PROMPT_PATH = (
+    Path(__file__).resolve().parent / "prompt_for_answer_extraction.md"
+)
+
 
 def load_json_or_jsonl(file_path: str) -> List[Dict[str, Any]]:
     """Load either a JSON array file or a JSONL file."""
@@ -48,10 +52,18 @@ def load_json_or_jsonl(file_path: str) -> List[Dict[str, Any]]:
     return data
 
 
+def load_mmlongbench_extraction_prompt() -> str:
+    with MMLONGBENCH_EXTRACTION_PROMPT_PATH.open("r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
 def score_mmlongbench_doc(
-    dataset_dir: str, predictions_file: str, output_file: str
+    dataset_dir: str,
+    predictions_file: str,
+    output_file: str,
+    extracted_predictions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Score RAG-Anything MMLongBench-Doc outputs with MM-LeanRAG metrics."""
+    """Score MMLongBench-Doc outputs after optional answer extraction."""
     gold = {
         (str(row.get("doc_id", "")), str(row.get("question_id", ""))): row
         for row in _load_mmlongbench_doc_gold(dataset_dir)
@@ -60,12 +72,14 @@ def score_mmlongbench_doc(
     predictions = load_json_or_jsonl(predictions_file)
 
     rows = []
-    for pred in predictions:
+    extracted_predictions = extracted_predictions or []
+    for index, pred in enumerate(predictions):
         key = (str(pred.get("doc_id", "")), str(pred.get("question_id", "")))
         sample = gold.get(key)
         if sample is None:
             sample = _match_gold_by_question(gold, pred)
-        rows.append(_score_mmlongbench_doc_row(sample, pred))
+        extracted = extracted_predictions[index] if index < len(extracted_predictions) else None
+        rows.append(_score_mmlongbench_doc_row(sample, pred, extracted))
 
     summary = {
         "overall": _aggregate_score_rows(rows),
@@ -85,6 +99,88 @@ def score_mmlongbench_doc(
     return output
 
 
+async def score_mmlongbench_doc_with_extraction(
+    dataset_dir: str,
+    predictions_file: str,
+    output_file: str,
+    api_key: str,
+    base_url: Optional[str],
+    evaluation_model: str,
+    request_timeout: int = 60,
+    max_retries: int = 3,
+) -> Dict[str, Any]:
+    """Extract concise answers with an LLM, then run MMLongBench-Doc scoring."""
+    predictions = load_json_or_jsonl(predictions_file)
+    extracted_predictions = []
+
+    for index, pred in enumerate(predictions, 1):
+        question = str(pred.get("question", "")).strip()
+        raw_prediction = _stringify_answer(pred.get("prediction", pred.get("answer", "")))
+        extracted = await _extract_mmlongbench_answer(
+            question=question,
+            raw_prediction=raw_prediction,
+            api_key=api_key,
+            base_url=base_url,
+            evaluation_model=evaluation_model,
+            request_timeout=request_timeout,
+            max_retries=max_retries,
+        )
+        extracted["index"] = index
+        extracted_predictions.append(extracted)
+
+    return score_mmlongbench_doc(
+        dataset_dir,
+        predictions_file,
+        output_file,
+        extracted_predictions=extracted_predictions,
+    )
+
+
+async def _extract_mmlongbench_answer(
+    question: str,
+    raw_prediction: str,
+    api_key: str,
+    base_url: Optional[str],
+    evaluation_model: str,
+    request_timeout: int,
+    max_retries: int,
+) -> Dict[str, Any]:
+    prompt = (
+        f"{load_mmlongbench_extraction_prompt()}\n\n"
+        f"Question: {question}\n"
+        f"Analysis: {raw_prediction}\n"
+    )
+    last_error = None
+    response = ""
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = await asyncio.wait_for(
+                openai_complete_if_cache(
+                    model=evaluation_model,
+                    prompt=prompt,
+                    system_prompt="You extract concise benchmark answers. Follow the requested two-line output format exactly.",
+                    api_key=api_key,
+                    base_url=base_url,
+                    temperature=0.0,
+                    max_tokens=256,
+                ),
+                timeout=request_timeout,
+            )
+            parsed = _parse_mmlongbench_extraction(response)
+            parsed["raw_extraction"] = response
+            parsed["extraction_error"] = None
+            return parsed
+        except Exception as exc:
+            last_error = str(exc)
+            if attempt < max_retries:
+                await asyncio.sleep(2 ** (attempt - 1))
+
+    parsed = _parse_mmlongbench_extraction("")
+    parsed["raw_extraction"] = response
+    parsed["extraction_error"] = last_error or "answer extraction failed"
+    return parsed
+
+
 def _load_mmlongbench_doc_gold(dataset_dir: str) -> List[Dict[str, Any]]:
     dataset_path = Path(dataset_dir)
     qa_file = dataset_path / "qa.jsonl"
@@ -93,12 +189,20 @@ def _load_mmlongbench_doc_gold(dataset_dir: str) -> List[Dict[str, Any]]:
     raise FileNotFoundError(f"MMLongBench-Doc qa.jsonl not found: {qa_file}")
 
 
-def _score_mmlongbench_doc_row(sample: Optional[Dict[str, Any]], pred: Dict[str, Any]):
+def _score_mmlongbench_doc_row(
+    sample: Optional[Dict[str, Any]],
+    pred: Dict[str, Any],
+    extracted: Optional[Dict[str, Any]] = None,
+):
     metadata = sample or {}
     gold_answer = metadata.get(
         "answer", pred.get("correct_answer", pred.get("expected_answer", ""))
     )
-    prediction = pred.get("prediction", pred.get("answer", ""))
+    raw_prediction = pred.get("prediction", pred.get("answer", ""))
+    extracted = extracted or {}
+    prediction = extracted.get("extracted_answer")
+    if prediction is None or prediction == "":
+        prediction = raw_prediction
     answer_format = _clean_scalar(metadata.get("answer_format", pred.get("answer_format")))
     evidence_pages = _parse_list(metadata.get("evidence_pages", pred.get("evidence_pages")))
     evidence_sources = [
@@ -113,7 +217,12 @@ def _score_mmlongbench_doc_row(sample: Optional[Dict[str, Any]], pred: Dict[str,
         "question_id": pred.get("question_id", metadata.get("question_id", "")),
         "question": pred.get("question", metadata.get("question", "")),
         "gold_answer": gold_answer,
+        "raw_prediction": raw_prediction,
         "prediction": prediction,
+        "extracted_answer": extracted.get("extracted_answer"),
+        "predicted_answer_format": extracted.get("answer_format"),
+        "raw_extraction": extracted.get("raw_extraction"),
+        "extraction_error": extracted.get("extraction_error"),
         "answer_format": answer_format or "Unknown",
         "doc_type": _clean_scalar(metadata.get("doc_type", pred.get("doc_type")))
         or "Unknown",
@@ -129,21 +238,7 @@ def _score_mmlongbench_doc_row(sample: Optional[Dict[str, Any]], pred: Dict[str,
 def _answer_metrics(gold: Any, pred: Any, answer_format: Optional[str]) -> Dict[str, Any]:
     gold_text = _stringify_answer(gold)
     pred_text = _stringify_answer(pred)
-    is_unanswerable = _normalize(gold_text) in {"not answerable", "none", "nan", ""}
-    if is_unanswerable:
-        score = (
-            1.0
-            if _normalize(pred_text) in {"not answerable", "none", "unknown", "unanswerable", ""}
-            else 0.0
-        )
-        return {
-            "answer_score": score,
-            "exact_match": score,
-            "token_f1": score,
-            "numeric_match": None,
-            "list_f1": None,
-        }
-
+    score = _mmlongbench_eval_score(gold, pred, answer_format)
     exact = 1.0 if _normalize(gold_text) == _normalize(pred_text) else 0.0
     token_f1 = _token_f1(gold_text, pred_text)
     numeric_match = (
@@ -152,19 +247,193 @@ def _answer_metrics(gold: Any, pred: Any, answer_format: Optional[str]) -> Dict[
         else None
     )
     list_f1 = _list_f1(gold, pred_text) if answer_format == "List" else None
-    if list_f1 is not None:
-        score = list_f1
-    elif numeric_match is not None:
-        score = numeric_match
-    else:
-        score = max(exact, token_f1)
     return {
         "answer_score": score,
+        "mmlongbench_score": score,
         "exact_match": exact,
         "token_f1": token_f1,
         "numeric_match": numeric_match,
         "list_f1": list_f1,
     }
+
+
+def _parse_mmlongbench_extraction(response: str) -> Dict[str, Any]:
+    answer = ""
+    answer_format = ""
+    answer_match = re.search(
+        r"Extracted\s+answer\s*:\s*(.*?)(?:\n\s*Answer\s+format\s*:|$)",
+        response,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    format_match = re.search(
+        r"Answer\s+format\s*:\s*(.*)$",
+        response,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if answer_match:
+        answer = answer_match.group(1).strip().strip("`").strip()
+    if format_match:
+        answer_format = format_match.group(1).strip().strip("`").strip()
+        answer_format = answer_format.splitlines()[0].strip()
+    return {
+        "extracted_answer": answer,
+        "answer_format": _normalize_answer_format(answer_format),
+    }
+
+
+def _normalize_answer_format(answer_format: Any) -> str:
+    text = _clean_scalar(answer_format) or ""
+    normalized = text.lower()
+    if normalized in {"integer", "int"}:
+        return "Int"
+    if normalized in {"float", "double", "number"}:
+        return "Float"
+    if normalized in {"list", "array"}:
+        return "List"
+    if normalized in {"string", "str", "none"}:
+        return "Str" if normalized != "none" else "None"
+    return text
+
+
+def _mmlongbench_eval_score(gt: Any, pred: Any, answer_type: Optional[str]) -> float:
+    answer_type = _normalize_answer_format(answer_type)
+    if answer_type == "Int":
+        try:
+            gt_value = int(float(_clean_mmlongbench_string(gt)))
+            pred_value = int(float(_clean_mmlongbench_string(pred)))
+            return float(gt_value == pred_value)
+        except Exception:
+            return 0.0
+
+    if answer_type == "Float":
+        try:
+            gt_value = float(_clean_mmlongbench_string(gt))
+            pred_value = float(_clean_mmlongbench_string(pred))
+        except Exception:
+            return 0.0
+        return float(_is_float_equal(gt_value, pred_value, include_percentage=True, is_close=True))
+
+    if answer_type in {"Str", "None", ""}:
+        gt_text = _clean_mmlongbench_string(gt)
+        pred_text = _clean_mmlongbench_string(pred)
+        if _is_mmlongbench_exact_match(gt_text):
+            return float(gt_text == pred_text)
+        return float(_anls_compute(gt_text, pred_text))
+
+    gt_items = _parse_mmlongbench_answer_list(gt)
+    pred_items = _parse_mmlongbench_answer_list(pred)
+    if len(gt_items) != len(pred_items):
+        return 0.0
+    if not gt_items:
+        return 1.0 if not pred_items else 0.0
+
+    gt_clean = sorted(_clean_mmlongbench_string(item) for item in gt_items)
+    pred_clean = sorted(_clean_mmlongbench_string(item) for item in pred_items)
+    if _is_float_text(gt_clean[0]) or _is_mmlongbench_exact_match(gt_clean[0]):
+        return float("-".join(gt_clean) == "-".join(pred_clean))
+    return float(min(_anls_compute(gt_v, pred_v) for gt_v, pred_v in zip(gt_clean, pred_clean)))
+
+
+def _parse_mmlongbench_answer_list(value: Any) -> List[Any]:
+    if isinstance(value, list):
+        return value
+    text = _stringify_answer(value).strip()
+    if text.startswith("["):
+        try:
+            parsed = ast.literal_eval(text)
+            return parsed if isinstance(parsed, list) else [parsed]
+        except (SyntaxError, ValueError):
+            pass
+    return [value]
+
+
+def _clean_mmlongbench_string(value: Any) -> str:
+    text = str(value).lower().strip()
+    for suffix in ("miles", "mile", "million"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+    text = re.sub(r"\s*\([^)]*\)", "", text).strip()
+    text = re.sub(r"^['\"]|['\"]$", "", text).strip()
+    return text.strip().lstrip("$").strip().rstrip("%").strip()
+
+
+def _is_mmlongbench_exact_match(text: str) -> bool:
+    if "https://" in text:
+        return True
+    if text.endswith(".py") or text.endswith("ipynb"):
+        return True
+    if text.startswith("page"):
+        return True
+    if re.fullmatch(r"\b\d+(-\d+|\s\d+)?\b", text):
+        return True
+    if "a.m." in text or "p.m." in text:
+        return True
+    if re.fullmatch(r"\b\d{4}[-\s]\d{2}[-\s]\d{2}\b", text):
+        return True
+    if re.fullmatch(r"\b\d{4}[-\s]\d{2}\b", text):
+        return True
+    if re.fullmatch(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", text):
+        return True
+    return False
+
+
+def _levenshtein_distance(left: str, right: str) -> int:
+    if len(left) > len(right):
+        left, right = right, left
+    distances = range(len(left) + 1)
+    for index_right, char_right in enumerate(right):
+        next_distances = [index_right + 1]
+        for index_left, char_left in enumerate(left):
+            if char_left == char_right:
+                next_distances.append(distances[index_left])
+            else:
+                next_distances.append(
+                    1
+                    + min(
+                        distances[index_left],
+                        distances[index_left + 1],
+                        next_distances[-1],
+                    )
+                )
+        distances = next_distances
+    return distances[-1]
+
+
+def _anls_compute(groundtruth: str, prediction: str, threshold: float = 0.5) -> float:
+    distance = _levenshtein_distance(groundtruth, prediction)
+    length = max(len(groundtruth.upper()), len(prediction.upper()))
+    value = 0.0 if length == 0 else float(distance) / float(length)
+    anls = 1.0 - value
+    return 0.0 if anls <= threshold else anls
+
+
+def _is_float_equal(
+    reference: float,
+    prediction: float,
+    include_percentage: bool = False,
+    is_close: bool = False,
+) -> bool:
+    references = [reference / 100, reference, reference * 100] if include_percentage else [reference]
+    for item in references:
+        if is_close and math.isclose(item, prediction, rel_tol=0.01):
+            return True
+        precision = max(min(_float_precision(prediction), _float_precision(item)), 2)
+        if round(prediction, precision) == round(item, precision):
+            return True
+    return False
+
+
+def _float_precision(value: float) -> int:
+    text = str(value)
+    return len(text.split(".")[-1]) if "." in text else 3
+
+
+def _is_float_text(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
 
 
 def _evidence_metrics(gold_pages: List[int], pred_pages: List[int]) -> Dict[str, Any]:
@@ -254,6 +523,7 @@ def _aggregate_score_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "count": len(rows),
         "answer_score": _mean_score(rows, "answer_score"),
+        "mmlongbench_score": _mean_score(rows, "mmlongbench_score"),
         "exact_match": _mean_score(rows, "exact_match"),
         "token_f1": _mean_score(rows, "token_f1"),
         "numeric_match": _mean_score(rows, "numeric_match"),
@@ -269,6 +539,11 @@ def _aggregate_score_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "page_min_abs_delta": _mean_score(rows, "page_min_abs_delta"),
         "missing_workspace_rate": (
             sum(1 for row in rows if row.get("trace_error")) / len(rows)
+            if rows
+            else 0.0
+        ),
+        "answer_extraction_error_rate": (
+            sum(1 for row in rows if row.get("extraction_error")) / len(rows)
             if rows
             else 0.0
         ),
@@ -2240,16 +2515,25 @@ def main():
         if not os.path.exists(predictions_file):
             print(f"Error: prediction file does not exist: {predictions_file}")
             return
+        if not args.api_key:
+            print("Error: an API key is required for MMLongBench-Doc answer extraction")
+            print("Set LLM_BINDING_API_KEY or pass --api-key")
+            return
 
         output_file = args.score_output_file or os.path.join(
             args.output_dir, "mmlongbench_doc_score.json"
         )
-        output = score_mmlongbench_doc(
-            args.dataset_dir,
-            predictions_file,
-            output_file,
+        output = asyncio.run(
+            score_mmlongbench_doc_with_extraction(
+                args.dataset_dir,
+                predictions_file,
+                output_file,
+                api_key=args.api_key,
+                base_url=args.base_url,
+                evaluation_model=args.evaluation_model,
+            )
         )
-        print("MMLongBench-Doc rule-based scoring completed")
+        print("MMLongBench-Doc answer extraction and rule-based scoring completed")
         print(f"Output file: {output_file}")
         print(json.dumps(output["summary"]["overall"], ensure_ascii=False, indent=2))
         return

@@ -261,7 +261,7 @@ def _parse_mmlongbench_extraction(response: str) -> Dict[str, Any]:
     answer = ""
     answer_format = ""
     answer_match = re.search(
-        r"Extracted\s+answer\s*:\s*(.*?)(?:\n\s*Answer\s+format\s*:|$)",
+        r"Extracted\s+answer\s*:\s*(.*?)(?=\s*Answer\s+format\s*:|$)",
         response,
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -274,7 +274,7 @@ def _parse_mmlongbench_extraction(response: str) -> Dict[str, Any]:
         answer = answer_match.group(1).strip().strip("`").strip()
     if format_match:
         answer_format = format_match.group(1).strip().strip("`").strip()
-        answer_format = answer_format.splitlines()[0].strip()
+        answer_format = re.split(r"[\s`]+", answer_format, maxsplit=1)[0].strip()
     return {
         "extracted_answer": answer,
         "answer_format": _normalize_answer_format(answer_format),

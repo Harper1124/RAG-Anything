@@ -5,6 +5,10 @@ import json
 import asyncio
 import logging
 import time
+import ast
+import math
+import re
+from collections import defaultdict
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import pandas as pd
@@ -42,6 +46,385 @@ def load_json_or_jsonl(file_path: str) -> List[Dict[str, Any]]:
     if not isinstance(data, list):
         raise ValueError(f"Expected a JSON array or JSONL records: {file_path}")
     return data
+
+
+def score_mmlongbench_doc(
+    dataset_dir: str, predictions_file: str, output_file: str
+) -> Dict[str, Any]:
+    """Score RAG-Anything MMLongBench-Doc outputs with MM-LeanRAG metrics."""
+    gold = {
+        (str(row.get("doc_id", "")), str(row.get("question_id", ""))): row
+        for row in _load_mmlongbench_doc_gold(dataset_dir)
+        if row.get("question")
+    }
+    predictions = load_json_or_jsonl(predictions_file)
+
+    rows = []
+    for pred in predictions:
+        key = (str(pred.get("doc_id", "")), str(pred.get("question_id", "")))
+        sample = gold.get(key)
+        if sample is None:
+            sample = _match_gold_by_question(gold, pred)
+        rows.append(_score_mmlongbench_doc_row(sample, pred))
+
+    summary = {
+        "overall": _aggregate_score_rows(rows),
+        "by_answer_format": _aggregate_score_groups(rows, "answer_format"),
+        "by_doc_type": _aggregate_score_groups(rows, "doc_type"),
+        "by_evidence_source": _aggregate_multivalue_score_groups(
+            rows, "evidence_sources"
+        ),
+        "num_predictions": len(predictions),
+        "num_gold": len(gold),
+    }
+    output = {"summary": summary, "items": rows}
+    output_path = Path(output_file)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as f:
+        json.dump(output, f, ensure_ascii=False, indent=2)
+    return output
+
+
+def _load_mmlongbench_doc_gold(dataset_dir: str) -> List[Dict[str, Any]]:
+    dataset_path = Path(dataset_dir)
+    qa_file = dataset_path / "qa.jsonl"
+    if qa_file.exists():
+        return load_json_or_jsonl(str(qa_file))
+    raise FileNotFoundError(f"MMLongBench-Doc qa.jsonl not found: {qa_file}")
+
+
+def _score_mmlongbench_doc_row(sample: Optional[Dict[str, Any]], pred: Dict[str, Any]):
+    metadata = sample or {}
+    gold_answer = metadata.get(
+        "answer", pred.get("correct_answer", pred.get("expected_answer", ""))
+    )
+    prediction = pred.get("prediction", pred.get("answer", ""))
+    answer_format = _clean_scalar(metadata.get("answer_format", pred.get("answer_format")))
+    evidence_pages = _parse_list(metadata.get("evidence_pages", pred.get("evidence_pages")))
+    evidence_sources = [
+        _clean_scalar(item)
+        for item in _parse_list(metadata.get("evidence_sources", pred.get("evidence_sources")))
+    ]
+    retrieved_pages = sorted(_extract_pages(pred))
+    answer_metrics = _answer_metrics(gold_answer, prediction, answer_format)
+    evidence_metrics = _evidence_metrics(evidence_pages, retrieved_pages)
+    return {
+        "doc_id": pred.get("doc_id", metadata.get("doc_id", "")),
+        "question_id": pred.get("question_id", metadata.get("question_id", "")),
+        "question": pred.get("question", metadata.get("question", "")),
+        "gold_answer": gold_answer,
+        "prediction": prediction,
+        "answer_format": answer_format or "Unknown",
+        "doc_type": _clean_scalar(metadata.get("doc_type", pred.get("doc_type")))
+        or "Unknown",
+        "evidence_pages": evidence_pages,
+        "retrieved_pages": retrieved_pages,
+        "evidence_sources": evidence_sources,
+        **answer_metrics,
+        **evidence_metrics,
+        "trace_error": (pred.get("trace") or {}).get("error"),
+    }
+
+
+def _answer_metrics(gold: Any, pred: Any, answer_format: Optional[str]) -> Dict[str, Any]:
+    gold_text = _stringify_answer(gold)
+    pred_text = _stringify_answer(pred)
+    is_unanswerable = _normalize(gold_text) in {"not answerable", "none", "nan", ""}
+    if is_unanswerable:
+        score = (
+            1.0
+            if _normalize(pred_text) in {"not answerable", "none", "unknown", "unanswerable", ""}
+            else 0.0
+        )
+        return {
+            "answer_score": score,
+            "exact_match": score,
+            "token_f1": score,
+            "numeric_match": None,
+            "list_f1": None,
+        }
+
+    exact = 1.0 if _normalize(gold_text) == _normalize(pred_text) else 0.0
+    token_f1 = _token_f1(gold_text, pred_text)
+    numeric_match = (
+        _numeric_match(gold_text, pred_text)
+        if answer_format in {"Int", "Float"}
+        else None
+    )
+    list_f1 = _list_f1(gold, pred_text) if answer_format == "List" else None
+    if list_f1 is not None:
+        score = list_f1
+    elif numeric_match is not None:
+        score = numeric_match
+    else:
+        score = max(exact, token_f1)
+    return {
+        "answer_score": score,
+        "exact_match": exact,
+        "token_f1": token_f1,
+        "numeric_match": numeric_match,
+        "list_f1": list_f1,
+    }
+
+
+def _evidence_metrics(gold_pages: List[int], pred_pages: List[int]) -> Dict[str, Any]:
+    if not gold_pages:
+        return {
+            "page_hit": None,
+            "page_precision": None,
+            "page_recall": None,
+            "page_f1": None,
+            "page_hit_near": None,
+            "page_precision_near": None,
+            "page_recall_near": None,
+            "page_f1_near": None,
+            "page_min_abs_delta": None,
+        }
+    gold_set = set(gold_pages)
+    pred_set = set(pred_pages)
+    hit = 1.0 if gold_set & pred_set else 0.0
+    precision = len(gold_set & pred_set) / len(pred_set) if pred_set else 0.0
+    recall = len(gold_set & pred_set) / len(gold_set)
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    near_pred_set = _expand_pages(pred_set, tolerance=1)
+    near_gold_set = _expand_pages(gold_set, tolerance=1)
+    near_hit = 1.0 if gold_set & near_pred_set else 0.0
+    near_precision = len(pred_set & near_gold_set) / len(pred_set) if pred_set else 0.0
+    near_recall = len(gold_set & near_pred_set) / len(gold_set)
+    near_f1 = (
+        2 * near_precision * near_recall / (near_precision + near_recall)
+        if near_precision + near_recall
+        else 0.0
+    )
+    min_delta = min(
+        (abs(gold_page - pred_page) for gold_page in gold_set for pred_page in pred_set),
+        default=None,
+    )
+    return {
+        "page_hit": hit,
+        "page_precision": precision,
+        "page_recall": recall,
+        "page_f1": f1,
+        "page_hit_near": near_hit,
+        "page_precision_near": near_precision,
+        "page_recall_near": near_recall,
+        "page_f1_near": near_f1,
+        "page_min_abs_delta": min_delta,
+    }
+
+
+def _expand_pages(pages: set[int], tolerance: int) -> set[int]:
+    expanded = set()
+    for page in pages:
+        expanded.update(range(max(1, page - tolerance), page + tolerance + 1))
+    return expanded
+
+
+def _extract_pages(pred: Dict[str, Any]) -> set[int]:
+    pages = set()
+    evidence_groups = [
+        pred.get("text_evidence", []),
+        pred.get("visual_evidence", []),
+        pred.get("table_evidence", []),
+    ]
+    trace = pred.get("trace") or {}
+    evidence_groups.extend(
+        [
+            trace.get("text_evidence", []),
+            trace.get("visual_evidence", []),
+            trace.get("table_evidence", []),
+        ]
+    )
+    for group in evidence_groups:
+        for item in group or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("page", "page_start", "page_end"):
+                if item.get(key) is not None:
+                    pages.add(_safe_int(item[key]))
+            if item.get("page_start") is not None and item.get("page_end") is not None:
+                start = _safe_int(item["page_start"])
+                end = _safe_int(item["page_end"])
+                if start and end and end >= start and end - start <= 20:
+                    pages.update(range(start, end + 1))
+    return {page for page in pages if page is not None}
+
+
+def _aggregate_score_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "count": len(rows),
+        "answer_score": _mean_score(rows, "answer_score"),
+        "exact_match": _mean_score(rows, "exact_match"),
+        "token_f1": _mean_score(rows, "token_f1"),
+        "numeric_match": _mean_score(rows, "numeric_match"),
+        "list_f1": _mean_score(rows, "list_f1"),
+        "page_hit": _mean_score(rows, "page_hit"),
+        "page_precision": _mean_score(rows, "page_precision"),
+        "page_recall": _mean_score(rows, "page_recall"),
+        "page_f1": _mean_score(rows, "page_f1"),
+        "page_hit_near": _mean_score(rows, "page_hit_near"),
+        "page_precision_near": _mean_score(rows, "page_precision_near"),
+        "page_recall_near": _mean_score(rows, "page_recall_near"),
+        "page_f1_near": _mean_score(rows, "page_f1_near"),
+        "page_min_abs_delta": _mean_score(rows, "page_min_abs_delta"),
+        "missing_workspace_rate": (
+            sum(1 for row in rows if row.get("trace_error")) / len(rows)
+            if rows
+            else 0.0
+        ),
+    }
+
+
+def _aggregate_score_groups(rows: List[Dict[str, Any]], key: str) -> Dict[str, Any]:
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row.get(key) or "Unknown"].append(row)
+    return {name: _aggregate_score_rows(items) for name, items in sorted(groups.items())}
+
+
+def _aggregate_multivalue_score_groups(
+    rows: List[Dict[str, Any]], key: str
+) -> Dict[str, Any]:
+    groups = defaultdict(list)
+    for row in rows:
+        values = row.get(key) or ["None"]
+        for value in values:
+            groups[value or "None"].append(row)
+    return {name: _aggregate_score_rows(items) for name, items in sorted(groups.items())}
+
+
+def _mean_score(rows: List[Dict[str, Any]], key: str) -> Optional[float]:
+    values = [row[key] for row in rows if row.get(key) is not None]
+    return sum(values) / len(values) if values else None
+
+
+def _match_gold_by_question(gold: Dict[tuple, Dict[str, Any]], pred: Dict[str, Any]):
+    doc_id = str(pred.get("doc_id", ""))
+    question = str(pred.get("question", ""))
+    for (gold_doc_id, _), sample in gold.items():
+        if gold_doc_id == doc_id and sample.get("question") == question:
+            return sample
+    return None
+
+
+def _parse_list(value: Any) -> List[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return []
+    try:
+        parsed = ast.literal_eval(text)
+        return parsed if isinstance(parsed, list) else [parsed]
+    except (SyntaxError, ValueError):
+        return [text]
+
+
+def _stringify_answer(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(_stringify_answer(item) for item in value)
+    if hasattr(value, "tolist"):
+        return _stringify_answer(value.tolist())
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _clean_scalar(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    text = str(value).strip()
+    return None if not text or text.lower() in {"nan", "none"} else text
+
+
+def _normalize(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9.%/-]+", " ", text)
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    return " ".join(text.split())
+
+
+def _token_f1(gold: str, pred: str) -> float:
+    gold_tokens = _normalize(gold).split()
+    pred_tokens = _normalize(pred).split()
+    if not gold_tokens or not pred_tokens:
+        return 1.0 if gold_tokens == pred_tokens else 0.0
+    common = 0
+    pred_counts = defaultdict(int)
+    for token in pred_tokens:
+        pred_counts[token] += 1
+    for token in gold_tokens:
+        if pred_counts[token] > 0:
+            common += 1
+            pred_counts[token] -= 1
+    if common == 0:
+        return 0.0
+    precision = common / len(pred_tokens)
+    recall = common / len(gold_tokens)
+    return 2 * precision * recall / (precision + recall)
+
+
+def _numeric_match(gold: str, pred: str) -> float:
+    gold_nums = _numbers(gold)
+    pred_nums = _numbers(pred)
+    if not gold_nums or not pred_nums:
+        return 0.0
+    for gold_num in gold_nums:
+        for pred_num in pred_nums:
+            if _close_number(gold_num, pred_num):
+                return 1.0
+    return 0.0
+
+
+def _numbers(text: str) -> List[float]:
+    nums = []
+    for raw in re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?%?", text):
+        scale = 0.01 if raw.endswith("%") else 1.0
+        nums.append(float(raw.rstrip("%").replace(",", "")) * scale)
+    return nums
+
+
+def _close_number(left: float, right: float) -> bool:
+    return math.isclose(left, right, rel_tol=1e-3, abs_tol=1e-3) or math.isclose(
+        left, right * 0.01, rel_tol=1e-3, abs_tol=1e-3
+    )
+
+
+def _list_f1(gold: Any, pred: str) -> float:
+    gold_items = [_normalize(_stringify_answer(item)) for item in _parse_list(gold)]
+    pred_items = [
+        _normalize(item)
+        for item in re.split(r"[,;\n]|\band\b", pred)
+        if _normalize(item)
+    ]
+    if not gold_items:
+        return 0.0
+    matched = 0
+    used = set()
+    for gold_item in gold_items:
+        for idx, pred_item in enumerate(pred_items):
+            if idx in used:
+                continue
+            if gold_item == pred_item or gold_item in pred_item or pred_item in gold_item:
+                matched += 1
+                used.add(idx)
+                break
+    precision = matched / len(pred_items) if pred_items else 0.0
+    recall = matched / len(gold_items)
+    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class LLMAnswerEvaluator:
@@ -1764,6 +2147,8 @@ class EvaluationConfig:
         self.max_evaluations = args.max_evaluations
         self.qa_data_dir = getattr(args, "qa_data_dir", None)
         self.qa_results_file = getattr(args, "qa_results_file", None)
+        self.dataset_dir = getattr(args, "dataset_dir", None)
+        self.score_output_file = getattr(args, "score_output_file", None)
         self.request_timeout = 15
         self.max_retries = 3
 
@@ -1821,9 +2206,17 @@ def main():
     parser.add_argument(
         "--evaluation-type",
         "-t",
-        choices=["accuracy_only", "comprehensive"],
+        choices=["accuracy_only", "comprehensive", "mmlongbench_doc"],
         default="comprehensive",
-        help="Evaluation type: accuracy_only or comprehensive (default: comprehensive)",
+        help="Evaluation type: accuracy_only, comprehensive, or mmlongbench_doc",
+    )
+    parser.add_argument(
+        "--dataset-dir",
+        help="MMLongBench-Doc dataset directory containing qa.jsonl; required for --evaluation-type mmlongbench_doc",
+    )
+    parser.add_argument(
+        "--score-output-file",
+        help="Output JSON file for mmlongbench_doc rule-based scores",
     )
     parser.add_argument(
         "--max-evaluations",
@@ -1833,6 +2226,33 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.evaluation_type == "mmlongbench_doc":
+        predictions_file = args.qa_results_file or args.rag_results_file
+        if not predictions_file:
+            print(
+                "Error: --qa-results-file or --rag-results-file is required for mmlongbench_doc scoring"
+            )
+            return
+        if not args.dataset_dir:
+            print("Error: --dataset-dir is required for mmlongbench_doc scoring")
+            return
+        if not os.path.exists(predictions_file):
+            print(f"Error: prediction file does not exist: {predictions_file}")
+            return
+
+        output_file = args.score_output_file or os.path.join(
+            args.output_dir, "mmlongbench_doc_score.json"
+        )
+        output = score_mmlongbench_doc(
+            args.dataset_dir,
+            predictions_file,
+            output_file,
+        )
+        print("MMLongBench-Doc rule-based scoring completed")
+        print(f"Output file: {output_file}")
+        print(json.dumps(output["summary"]["overall"], ensure_ascii=False, indent=2))
+        return
 
     # Check the API key.
     if not args.api_key:

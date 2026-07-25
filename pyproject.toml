@@ -24,8 +24,6 @@ dependencies = [
     "huggingface_hub",
     "lightrag-hku<1.5",
     "mineru[core]",
-    "openai",
-    "PyYAML",
     "tqdm",
 ]
 
@@ -71,13 +69,10 @@ dev-dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["raganything*", "multimodal*"]
+include = ["raganything*"]
 
 [tool.setuptools]
 include-package-data = true
-
-[tool.setuptools.package-data]
-multimodal = ["*.md"]
 
 [tool.setuptools.dynamic]
 version = {attr = "raganything.__version__"}

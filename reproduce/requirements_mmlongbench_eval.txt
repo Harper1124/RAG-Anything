@@ -1,0 +1,3 @@
+# Dependencies used only by the standalone MMLongBench-Doc evaluator.
+openai
+PyYAML

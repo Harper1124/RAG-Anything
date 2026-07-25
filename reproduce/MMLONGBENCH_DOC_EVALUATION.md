@@ -12,6 +12,13 @@ Precomputed extraction fields are accepted as `extracted_answer`,
 `extracted_answer_format`, `answer_extraction_raw`, and
 `answer_extraction_error` and are reused without another model call.
 
+Install the evaluator-only dependencies without changing RAG-Anything's runtime
+dependency set:
+
+```bash
+python -m pip install -r reproduce/requirements_mmlongbench_eval.txt
+```
+
 Run the main evaluation with:
 
 ```bash

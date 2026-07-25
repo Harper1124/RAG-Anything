@@ -118,8 +118,8 @@ def append_jsonl(path: Path, item: dict) -> None:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
-def load_completed_question_ids(path: Path) -> set[tuple[str, str]]:
-    completed: set[tuple[str, str]] = set()
+def load_completed_question_ids(path: Path) -> set[str]:
+    completed: set[str] = set()
     if not path.exists():
         return completed
     with path.open("r", encoding="utf-8") as f:
@@ -133,7 +133,7 @@ def load_completed_question_ids(path: Path) -> set[tuple[str, str]]:
                 continue
             question_id = item.get("question_id")
             if question_id:
-                completed.add((str(item.get("doc_id", "")), str(question_id)))
+                completed.add(str(question_id))
     return completed
 
 
@@ -312,8 +312,7 @@ async def run(args: argparse.Namespace) -> None:
 
         for item_index, item in enumerate(qa_items, 1):
             question_id = str(item.get("question_id", ""))
-            question_key = (str(item.get("doc_id", doc_id)), question_id)
-            if question_id and question_key in completed_question_ids:
+            if question_id and question_id in completed_question_ids:
                 logger.info(
                     f"  [{item_index}/{len(qa_items)}] Skipping completed {question_id}"
                 )
@@ -361,7 +360,7 @@ async def run(args: argparse.Namespace) -> None:
             }
             append_jsonl(output_file, result)
             if question_id:
-                completed_question_ids.add(question_key)
+                completed_question_ids.add(question_id)
 
     logger.info(f"Results saved to {output_file}")
 

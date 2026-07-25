@@ -2494,6 +2494,18 @@ def main():
         help="Output JSON file for mmlongbench_doc rule-based scores",
     )
     parser.add_argument(
+        "--config",
+        help="YAML config containing evaluation_model settings for mmlongbench_doc",
+    )
+    parser.add_argument(
+        "--extract-answers",
+        "--extract_answers",
+        action="store_true",
+        help="Extract standard answers before MMLongBench-Doc rule-based scoring",
+    )
+    parser.add_argument("--evaluation-temperature", type=float, default=None)
+    parser.add_argument("--evaluation-max-tokens", type=int, default=None)
+    parser.add_argument(
         "--max-evaluations",
         "-m",
         type=int,
@@ -2503,6 +2515,8 @@ def main():
     args = parser.parse_args()
 
     if args.evaluation_type == "mmlongbench_doc":
+        from multimodal.score_mmlongbench_doc import load_config, score_predictions
+
         predictions_file = args.qa_results_file or args.rag_results_file
         if not predictions_file:
             print(
@@ -2515,27 +2529,37 @@ def main():
         if not os.path.exists(predictions_file):
             print(f"Error: prediction file does not exist: {predictions_file}")
             return
-        if not args.api_key:
-            print("Error: an API key is required for MMLongBench-Doc answer extraction")
-            print("Set LLM_BINDING_API_KEY or pass --api-key")
-            return
-
         output_file = args.score_output_file or os.path.join(
             args.output_dir, "mmlongbench_doc_score.json"
         )
-        output = asyncio.run(
-            score_mmlongbench_doc_with_extraction(
-                args.dataset_dir,
-                predictions_file,
-                output_file,
-                api_key=args.api_key,
-                base_url=args.base_url,
-                evaluation_model=args.evaluation_model,
-            )
+        yaml_config = load_config(args.config)
+        model_config = dict(yaml_config.get("evaluation_model") or {})
+        if "model" not in model_config:
+            model_config["model"] = args.evaluation_model
+        if "api_key" not in model_config and args.api_key:
+            model_config["api_key"] = args.api_key
+        if "base_url" not in model_config and args.base_url:
+            model_config["base_url"] = args.base_url
+        if args.evaluation_temperature is not None:
+            model_config["temperature"] = args.evaluation_temperature
+        if args.evaluation_max_tokens is not None:
+            model_config["max_tokens"] = args.evaluation_max_tokens
+        model_config.setdefault("temperature", 0.0)
+        model_config.setdefault("max_tokens", 256)
+        output = asyncio.run(score_predictions(
+            args.dataset_dir,
+            predictions_file,
+            extract_answers=args.extract_answers,
+            model_config=model_config,
+        ))
+        output_path = Path(output_file)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        print("MMLongBench-Doc answer extraction and rule-based scoring completed")
+        print("MMLongBench-Doc LeanRAG-compatible rule-based scoring completed")
         print(f"Output file: {output_file}")
-        print(json.dumps(output["summary"]["overall"], ensure_ascii=False, indent=2))
+        print(json.dumps(output["overall"], ensure_ascii=False, indent=2))
         return
 
     # Check the API key.

@@ -80,4 +80,7 @@ memory-bank/
 .cursor/
 CLAUDE.md
 
-exp/
+exp/mmlongbench_doc/logs/
+exp/mmlongbench_doc/output/
+exp/mmlongbench_doc/storage/
+exp/mmlongbench_doc/*.txt

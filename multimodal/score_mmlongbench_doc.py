@@ -411,6 +411,13 @@ def match_gold(prediction: dict[str, Any], indexes: tuple[dict, dict]) -> dict[s
     return sample
 
 
+def raw_prediction_value(row: dict[str, Any]) -> Any:
+    """Read either LeanRAG-style or native RAG-Anything prediction output."""
+    if "prediction" in row:
+        return row.get("prediction")
+    return row.get("answer", "")
+
+
 async def score_predictions(
     dataset_dir: str | Path,
     predictions_file: str | Path,
@@ -422,9 +429,11 @@ async def score_predictions(
     gold_rows, predictions = load_gold(dataset_dir), load_records(predictions_file)
     for index, prediction in enumerate(predictions, 1):
         missing = [
-            key for key in ("doc_id", "question_id", "prediction")
+            key for key in ("doc_id", "question_id")
             if key not in prediction
         ]
+        if "prediction" not in prediction and "answer" not in prediction:
+            missing.append("prediction or answer")
         if missing:
             raise ValueError(
                 f"Prediction row {index} is missing required field(s): {', '.join(missing)}"
@@ -447,7 +456,7 @@ async def score_predictions(
         for prediction, gold in needs_extraction:
             extracted_rows.append(await extract_answer(
                 str(gold.get("question", "")),
-                str(prediction.get("prediction", "")),
+                str(raw_prediction_value(prediction)),
                 model_config,
                 prompt,
             ))
@@ -455,7 +464,7 @@ async def score_predictions(
 
     items = []
     for prediction, gold in aligned:
-        raw_prediction = prediction.get("prediction", "")
+        raw_prediction = raw_prediction_value(prediction)
         if "extracted_answer" in prediction:
             extraction = {
                 "extracted_answer": canonicalize_extracted_answer(prediction.get("extracted_answer")),
@@ -483,6 +492,9 @@ async def score_predictions(
             "evidence_sources": parse_sequence(gold.get("evidence_sources")),
             "doc_type": gold.get("doc_type") or "Unknown",
             "raw_prediction": raw_prediction,
+            "input_prediction_field": (
+                "prediction" if "prediction" in prediction else "answer"
+            ),
             "scored_prediction": scored_prediction,
             "extracted_answer": extraction.get("extracted_answer") if extraction else None,
             "extracted_answer_format": extraction.get("extracted_answer_format") if extraction else None,
@@ -547,7 +559,15 @@ def load_config(path: Optional[str | Path]) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset_dir", "--dataset-dir", required=True)
-    parser.add_argument("--predictions_file", "--predictions-file", required=True)
+    parser.add_argument(
+        "--predictions_file",
+        "--predictions-file",
+        required=True,
+        help=(
+            "JSON/JSONL predictions containing `prediction` (LeanRAG style) "
+            "or `answer` (native RAG-Anything style)"
+        ),
+    )
     parser.add_argument("--output_file", "--output-file", required=True)
     parser.add_argument("--config")
     parser.add_argument("--extract_answers", "--extract-answers", action="store_true")

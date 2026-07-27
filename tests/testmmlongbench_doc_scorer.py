@@ -107,6 +107,47 @@ class MMLongBenchDocScorerTests(unittest.TestCase):
             self.assertEqual(output["items"][0]["question_id"], "gold-id")
             self.assertEqual(output["overall"]["answer_score"], 1.0)
 
+    def test_native_raganything_answer_field_is_supported(self):
+        extracted_inputs = []
+
+        async def extract_native_answer(question, prediction, *args):
+            extracted_inputs.append((question, prediction))
+            return {
+                "extracted_answer": "Paris",
+                "extracted_answer_format": "Str",
+                "answer_extraction_raw": "Extracted answer: Paris\nAnswer format: String",
+                "answer_extraction_error": None,
+            }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            dataset = root / "dataset"
+            dataset.mkdir()
+            write_jsonl(dataset / "qa.jsonl", [{
+                "doc_id": "doc-1", "question_id": "q-1", "question": "Where?",
+                "answer": "Paris", "answer_format": "Str", "doc_type": "report",
+            }])
+            predictions = root / "qa_results_mix_mm.jsonl"
+            write_jsonl(predictions, [{
+                "doc_id": "doc-1", "question_id": "q-1", "question": "Where?",
+                "answer": "Paris", "correct_answer": "Paris", "success": True,
+            }])
+            with patch(
+                "multimodal.score_mmlongbench_doc.extract_answer",
+                side_effect=extract_native_answer,
+            ):
+                output = asyncio.run(score_predictions(
+                    dataset,
+                    predictions,
+                    extract_answers=True,
+                    model_config={"model": "test", "api_key": "test"},
+                ))
+            item = output["items"][0]
+            self.assertEqual(extracted_inputs, [("Where?", "Paris")])
+            self.assertEqual(item["raw_prediction"], "Paris")
+            self.assertEqual(item["input_prediction_field"], "answer")
+            self.assertEqual(output["overall"]["answer_score"], 1.0)
+
     def test_prediction_schema_is_validated(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -118,7 +159,7 @@ class MMLongBenchDocScorerTests(unittest.TestCase):
             }])
             predictions = root / "predictions.jsonl"
             write_jsonl(predictions, [{"doc_id": "doc-1", "question_id": "q-1"}])
-            with self.assertRaisesRegex(ValueError, "prediction"):
+            with self.assertRaisesRegex(ValueError, "prediction or answer"):
                 asyncio.run(score_predictions(dataset, predictions))
 
 

@@ -18,10 +18,11 @@ import logging
 import logging.config
 import os
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 from dotenv import load_dotenv
-from lightrag import LightRAG
+from lightrag import LightRAG, QueryParam
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
 from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
 from functools import partial
@@ -36,6 +37,9 @@ LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:7b")
 VISION_MODEL = os.getenv("VISION_MODEL", "qwen2.5vl:7b")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "bge-m3")
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "1024"))
+LLM_CALL_RECORDER: ContextVar[list[dict] | None] = ContextVar(
+    "LLM_CALL_RECORDER", default=None
+)
 
 
 def configure_logging() -> None:
@@ -118,6 +122,111 @@ def append_jsonl(path: Path, item: dict) -> None:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
+def truncate_text(text: str, max_chars: int | None) -> tuple[str, bool]:
+    if not max_chars or max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+    return text[:max_chars], True
+
+
+def sanitize_messages(messages):
+    if messages is None:
+        return None
+    sanitized = []
+    for message in messages:
+        if message is None:
+            continue
+        if not isinstance(message, dict):
+            sanitized.append(str(message))
+            continue
+        clean_message = dict(message)
+        content = clean_message.get("content")
+        if isinstance(content, list):
+            clean_content = []
+            for part in content:
+                if not isinstance(part, dict):
+                    clean_content.append(part)
+                    continue
+                clean_part = dict(part)
+                image_url = clean_part.get("image_url")
+                if isinstance(image_url, dict) and "url" in image_url:
+                    clean_part["image_url"] = {
+                        **image_url,
+                        "url": "<image data omitted>",
+                    }
+                clean_content.append(clean_part)
+            clean_message["content"] = clean_content
+        sanitized.append(clean_message)
+    return sanitized
+
+
+def record_model_call(
+    model: str,
+    prompt,
+    system_prompt=None,
+    history_messages=None,
+    messages=None,
+) -> None:
+    recorder = LLM_CALL_RECORDER.get()
+    if recorder is None:
+        return
+    prompt_text = "" if prompt is None else str(prompt)
+    recorder.append(
+        {
+            "model": model,
+            "prompt": prompt_text,
+            "prompt_char_count": len(prompt_text),
+            "system_prompt": system_prompt,
+            "history_messages": history_messages or [],
+            "messages": sanitize_messages(messages),
+        }
+    )
+
+
+def truncate_model_calls(calls: list[dict], max_chars: int | None) -> list[dict]:
+    truncated_calls = []
+    for call in calls:
+        truncated_call = dict(call)
+        prompt, was_truncated = truncate_text(
+            str(truncated_call.get("prompt", "")), max_chars
+        )
+        truncated_call["prompt"] = prompt
+        truncated_call["prompt_truncated"] = was_truncated
+        truncated_calls.append(truncated_call)
+    return truncated_calls
+
+
+async def capture_retrieval_evidence(
+    rag: RAGAnything,
+    question: str,
+    mode: str,
+    response_type: str,
+    max_chars: int | None,
+) -> dict:
+    evidence = {
+        "source": "lightrag.only_need_prompt",
+        "mode": mode,
+        "response_type": response_type,
+        "prompt": "",
+        "prompt_char_count": 0,
+        "truncated": False,
+        "error": None,
+    }
+    try:
+        query_param = QueryParam(
+            mode=mode,
+            response_type=response_type,
+            only_need_prompt=True,
+        )
+        prompt = await rag.lightrag.aquery(question, param=query_param)
+        prompt = "" if prompt is None else str(prompt)
+        evidence["prompt_char_count"] = len(prompt)
+        evidence["prompt"], evidence["truncated"] = truncate_text(prompt, max_chars)
+    except Exception as exc:
+        evidence["error"] = str(exc)
+        logger.exception(f"Failed to capture retrieval evidence: {exc}")
+    return evidence
+
+
 def load_completed_question_ids(path: Path) -> set[str]:
     completed: set[str] = set()
     if not path.exists():
@@ -139,6 +248,7 @@ def load_completed_question_ids(path: Path) -> set[str]:
 
 def build_model_functions(api_key: str, base_url: str, embedding_api_key: str, embedding_base_url: str):
     def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
+        record_model_call(LLM_MODEL, prompt, system_prompt, history_messages)
         return openai_complete_if_cache(
             LLM_MODEL,
             prompt,
@@ -157,6 +267,13 @@ def build_model_functions(api_key: str, base_url: str, embedding_api_key: str, e
         messages=None,
         **kwargs,
     ):
+        record_model_call(
+            VISION_MODEL,
+            prompt,
+            system_prompt,
+            history_messages,
+            messages,
+        )
         if messages:
             return openai_complete_if_cache(
                 VISION_MODEL,
@@ -324,6 +441,19 @@ async def run(args: argparse.Namespace) -> None:
                 continue
 
             logger.info(f"  [{item_index}/{len(qa_items)}] {question_id}")
+            retrieval_evidence = None
+            if args.save_retrieval_evidence:
+                retrieval_evidence = await capture_retrieval_evidence(
+                    rag=rag,
+                    question=question,
+                    mode=args.mode,
+                    response_type=args.response_type,
+                    max_chars=args.retrieval_evidence_max_chars,
+                )
+            llm_prompt_trace = []
+            recorder_token = None
+            if args.save_retrieval_evidence:
+                recorder_token = LLM_CALL_RECORDER.set(llm_prompt_trace)
             try:
                 answer = await rag.aquery(
                     question,
@@ -338,6 +468,9 @@ async def run(args: argparse.Namespace) -> None:
                 success = False
                 error = str(exc)
                 logger.exception(f"Query failed for question_id={question_id}: {exc}")
+            finally:
+                if recorder_token is not None:
+                    LLM_CALL_RECORDER.reset(recorder_token)
 
             result = {
                 "question_id": question_id,
@@ -358,6 +491,12 @@ async def run(args: argparse.Namespace) -> None:
                 "success": success,
                 "error": error,
             }
+            if retrieval_evidence is not None:
+                result["retrieval_evidence"] = retrieval_evidence
+                result["llm_prompt_trace"] = truncate_model_calls(
+                    llm_prompt_trace,
+                    args.retrieval_evidence_max_chars,
+                )
             append_jsonl(output_file, result)
             if question_id:
                 completed_question_ids.add(question_id)
@@ -413,6 +552,23 @@ def main() -> None:
     parser.add_argument("--mode", default="mix", choices=["local", "global", "hybrid", "naive", "mix"])
     parser.add_argument("--response-type", default="One Sentence")
     parser.add_argument("--vlm-enhanced", action="store_true")
+    parser.add_argument(
+        "--save-retrieval-evidence",
+        action="store_true",
+        help=(
+            "Save the LightRAG only_need_prompt output for each question. "
+            "This is the retrieved evidence text assembled before answer generation."
+        ),
+    )
+    parser.add_argument(
+        "--retrieval-evidence-max-chars",
+        type=int,
+        default=0,
+        help=(
+            "Maximum characters of retrieval_evidence.prompt to write per row. "
+            "Use 0 to keep the full prompt."
+        ),
+    )
     parser.add_argument("--max-docs", type=int, help="Limit documents for smoke tests")
     parser.add_argument(
         "--max-questions-per-doc",

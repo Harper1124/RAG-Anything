@@ -16,6 +16,8 @@ from typing import Any, Optional
 
 
 PROMPT_PATH = Path(__file__).with_name("prompt_for_answer_extraction.md")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = PROJECT_ROOT / ".env"
 SCORE_KEYS = (
     "answer_score",
     "official_raw_answer_score",
@@ -556,6 +558,30 @@ def load_config(path: Optional[str | Path]) -> dict[str, Any]:
     return config
 
 
+def load_env_file() -> None:
+    if not ENV_PATH.exists():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+
+def env_float(name: str) -> Optional[float]:
+    value = os.getenv(name)
+    if value in (None, ""):
+        return None
+    return float(value)
+
+
+def env_int(name: str) -> Optional[int]:
+    value = os.getenv(name)
+    if value in (None, ""):
+        return None
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset_dir", "--dataset-dir", required=True)
@@ -583,6 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    load_env_file()
     args = build_parser().parse_args()
     config = load_config(args.config)
     model_config = dict(config.get("evaluation_model") or {})
@@ -596,9 +623,11 @@ def main() -> None:
         "max_retries": args.max_retries,
     }
     model_config.update({key: value for key, value in overrides.items() if value is not None})
+    model_config.setdefault("model", os.getenv("EVALUATION_MODEL") or os.getenv("LLM_MODEL"))
     model_config.setdefault("api_key", os.getenv("EVALUATION_API_KEY") or os.getenv("LLM_BINDING_API_KEY"))
-    model_config.setdefault("temperature", 0.0)
-    model_config.setdefault("max_tokens", 256)
+    model_config.setdefault("base_url", os.getenv("EVALUATION_BASE_URL") or os.getenv("LLM_BINDING_HOST"))
+    model_config.setdefault("temperature", env_float("EVALUATION_TEMPERATURE") or 0.0)
+    model_config.setdefault("max_tokens", env_int("EVALUATION_MAX_TOKENS") or 256)
     output = asyncio.run(score_predictions(
         args.dataset_dir,
         args.predictions_file,

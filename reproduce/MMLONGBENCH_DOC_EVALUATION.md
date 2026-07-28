@@ -35,10 +35,18 @@ Run from the repository root. First install evaluator-only dependencies:
 python -m pip install -r reproduce/requirements_mmlongbench_eval.txt
 ```
 
-Edit `reproduce/mmlongbench_config.example.yaml` so that `evaluation_model`
-matches the LeanRAG run exactly. In particular, use the same model, endpoint,
-`temperature: 0.0`, and `max_tokens: 256`. This endpoint is independent of the
-LLM/VLM endpoint used by RAG-Anything to generate the original answers.
+Check `.env` so that the evaluation model settings match the LeanRAG run
+exactly. In particular, use the same model, endpoint, `temperature: 0.0`, and
+`max_tokens: 256`. These settings are independent of the LLM/VLM endpoint used
+by RAG-Anything to generate the original answers:
+
+```bash
+EVALUATION_MODEL=qwen2.5:7b
+EVALUATION_API_KEY=ollama
+EVALUATION_BASE_URL=http://127.0.0.1:11444/v1
+EVALUATION_TEMPERATURE=0.0
+EVALUATION_MAX_TOKENS=256
+```
 
 Then run:
 
@@ -47,9 +55,12 @@ python -m multimodal.score_mmlongbench_doc \
   --dataset_dir /path/to/datasets/mmlongbench_doc \
   --predictions_file exp/mmlongbench_doc/answers/qa_results_mix_mm.jsonl \
   --output_file exp/mmlongbench_doc/evaluation_results/leanrag_aligned_scores.json \
-  --config reproduce/mmlongbench_config.example.yaml \
   --extract_answers
 ```
+
+`--config reproduce/mmlongbench_config.example.yaml` remains supported as an
+explicit override, but it is not required when `.env` contains the
+`EVALUATION_*` settings above.
 
 No prediction conversion command is required. For these historical records,
 the scorer reads `answer` as the raw prediction. It still obtains gold answers

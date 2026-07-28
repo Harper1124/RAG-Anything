@@ -1,3 +1,4 @@
 # Dependencies used only by the standalone MMLongBench-Doc evaluator.
 openai
+python-dotenv
 PyYAML

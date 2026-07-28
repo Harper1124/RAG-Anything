@@ -71,6 +71,7 @@ tiktoken_cache/
 
 # unit-test files
 test_*
+!tests/test_hierarchy_*.py
 
 # Cline files
 memory-bank/

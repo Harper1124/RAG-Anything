@@ -1,0 +1,249 @@
+"""Chart-MRAG benchmark CLI. See CHART_MRAG.md for server setup."""
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import random
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
+
+
+def read_corpus(root):
+    images = defaultdict(list)
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            images[path.name].append(path.resolve())
+    corpus = {}
+    for kind in ("chart", "text"):
+        with (root / f"{kind}_corpus.jsonl").open(encoding="utf-8") as source:
+            for line in source:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                key = row["id"]
+                if key in corpus:
+                    raise ValueError(f"Duplicate corpus ID: {key}")
+                if kind == "chart":
+                    name = Path(row["chart"]).name
+                    if len(images[name]) != 1:
+                        raise ValueError(f"Expected one extracted image for {key}: {name}")
+                    block = {"type": "image", "img_path": str(images[name][0])}
+                else:
+                    if not row["text"].strip():
+                        raise ValueError(f"Empty paragraph: {key}")
+                    block = {"type": "text", "text": row["text"]}
+                corpus[key] = dict(block, page_idx=0)
+    if not images or not corpus:
+        raise ValueError("Empty corpus or missing extracted images")
+    return corpus
+
+
+def questions(root, gold=False):
+    from datasets import Dataset
+
+    columns = ["id", "query"]
+    if gold:
+        columns += ["gt_keypoints", "gt_answer"]
+    rows = {}
+    for shard in sorted((root / "data").glob("*.arrow")):
+        for row in Dataset.from_file(str(shard)).select_columns(columns):
+            key = row["id"]
+            if key in rows:
+                raise ValueError(f"Duplicate question ID: {key}")
+            rows[key] = row
+    if not rows:
+        raise ValueError(f"No questions found under {root}/data")
+    return rows
+
+
+def get_points(row):
+    points = row["gt_keypoints"]
+    if isinstance(points, str):
+        points = json.loads(points)
+    if not isinstance(points, dict) or not points:
+        raise ValueError(f"Invalid gt_keypoints for {row['id']}")
+    return points
+
+
+def save(db, stage, key, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?)",
+                   (stage, key, json.dumps(value, ensure_ascii=False)))
+
+
+def records(db, stage):
+    return {key: json.loads(value) for key, value in db.execute(
+        "SELECT id, value FROM records WHERE stage=? ORDER BY id", (stage,)
+    )}
+
+
+def bind(db, key, value):
+    previous = records(db, "config").get(key)
+    if previous is not None and previous != value:
+        raise ValueError(f"{key} changed. Use a fresh --work directory.")
+    save(db, "config", key, value)
+
+
+def evaluate(points, retrieved, verdict):
+    matched = verdict["matched"]
+    if (not isinstance(matched, list) or len(set(matched)) != len(matched)
+            or not set(matched) <= points.keys() or type(verdict["extra"]) is not bool):
+        raise ValueError(f"Invalid judge verdict: {verdict}")
+    scores = {"coverage": len(matched) / len(points),
+              "correctness": int(len(matched) == len(points) and not verdict["extra"])}
+    for k in (5, 10):
+        n = len(points.keys() & set(retrieved[:k]))
+        scores[f"all_evidence@{k}"] = int(n == len(points))
+        scores[f"fraction_recalled@{k}"] = n / len(points)
+    return scores
+
+
+async def run(args):
+    from dotenv import load_dotenv
+    load_dotenv(".env", override=False)
+    corpus = read_corpus(args.data)
+    qa = questions(args.data, gold=args.stage in {"check", "score"})
+    if args.stage in {"check", "score"}:
+        for row in qa.values():
+            unknown = get_points(row).keys() - corpus.keys()
+            if unknown:
+                raise ValueError(f"{row['id']} references absent evidence: {unknown}")
+    if args.stage == "check":
+        print(f"{len(corpus)} evidence items, {len(qa)} questions, all gold IDs resolved")
+        return
+
+    args.work.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(args.work / "chart_mrag.sqlite")
+    db.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")
+    rag = None
+    try:
+        if args.stage == "score":
+            await score(args, db, qa)
+            return
+        from reproduce.query_mmlongbench_doc import build_rag
+        from lightrag import QueryParam
+
+        digest = hashlib.sha256()
+        for key, block in sorted(corpus.items()):
+            digest.update(json.dumps([key, block], sort_keys=True).encode())
+            if block["type"] == "image":
+                digest.update(Path(block["img_path"]).read_bytes())
+        settings = {k: os.environ[k] for k in ("LLM_MODEL", "VISION_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM")}
+        settings.update({k: os.getenv(k) for k in ("LLM_BINDING_HOST", "EMBEDDING_BINDING_HOST")})
+        bind(db, "index", [settings, digest.hexdigest()])
+        index = args.work / "index"
+        if args.stage == "query" and not index.is_dir():
+            raise ValueError("Run the index stage first")
+        index.mkdir(exist_ok=True)
+        rag = await build_rag(index, "mineru", os.getenv("LLM_BINDING_API_KEY"),
+                              settings["LLM_BINDING_HOST"], os.getenv("EMBEDDING_BINDING_API_KEY"),
+                              settings["EMBEDDING_BINDING_HOST"])
+        init = await rag._ensure_lightrag_initialized()
+        if not init["success"]:
+            raise RuntimeError(init.get("error"))
+        for key, block in corpus.items():
+            if await rag.is_document_fully_processed(key):
+                continue
+            if args.stage == "query":
+                raise ValueError(f"Index incomplete at {key}; resume the index stage")
+            await rag.insert_content_list([block], file_path=key, doc_id=key)
+            if not await rag.is_document_fully_processed(key):
+                raise RuntimeError(f"Insertion incomplete for {key}")
+        if args.stage == "index":
+            print(f"Indexed {len(corpus)} evidence items")
+            return
+
+        query_digest = hashlib.sha256(json.dumps({k: r["query"] for k, r in qa.items()}, sort_keys=True).encode()).hexdigest()
+        bind(db, "query", [args.mode, args.seed, query_digest])
+        keys = sorted(qa)
+        random.Random(args.seed).shuffle(keys)
+        done = records(db, "answers")
+        for key in keys[:args.limit]:
+            if key in done:
+                continue
+            question = qa[key]["query"]
+            options = dict(chunk_top_k=10, enable_rerank=False)
+            result = await rag.lightrag.aquery_data(question, QueryParam(mode=args.mode, **options))
+            if result.get("status") == "failure":
+                raise RuntimeError(result.get("message"))
+            evidence = []
+            for chunk in result["data"]["chunks"]:
+                source = chunk["file_path"]
+                if source not in corpus:
+                    raise ValueError(f"Unmapped chunk source: {source}")
+                if source not in evidence:
+                    evidence.append(source)
+            answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str(args.data.resolve())], **options)
+            if not isinstance(answer, str) or not answer.strip():
+                raise RuntimeError(f"Empty model answer for {key}")
+            save(db, "answers", key, dict(id=key, query=question, answer=answer, retrieved=evidence))
+        export(db, "answers", args.work)
+    finally:
+        db.close()
+        if rag is not None:
+            await rag.finalize_storages()
+
+
+def export(db, stage, work):
+    path = work / f"{stage}.jsonl"
+    temp = path.with_suffix(".tmp")
+    with temp.open("w", encoding="utf-8") as out:
+        for row in records(db, stage).values():
+            print(json.dumps(row, ensure_ascii=False), file=out)
+    temp.replace(path)
+
+
+async def score(args, db, qa):
+    from openai import AsyncOpenAI
+    answers = records(db, "answers")
+    if not answers:
+        raise ValueError("Run query first")
+    model = os.environ["JUDGE_MODEL"]
+    host = os.getenv("JUDGE_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
+    bind(db, "judge", [model, host, hashlib.sha256(json.dumps(qa, sort_keys=True).encode()).hexdigest()])
+    done = records(db, "scores")
+    instruction = ("Compare the answer's distinct factual keypoints with the reference keypoints. "
+                   "Match each answer fact to at most one reference ID. Require correct values, units, "
+                   "groups and comparisons. Return JSON with matched (list of fully matched reference "
+                   "IDs) and extra (boolean: any additional unmatched or erroneous answer keypoint).")
+    async with AsyncOpenAI(base_url=host, api_key=os.getenv("JUDGE_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY")) as client:
+        for key, prediction in answers.items():
+            if key in done:
+                continue
+            row = qa[key]
+            if prediction["query"] != row["query"]:
+                raise ValueError(f"Question changed for {key}")
+            points = get_points(row)
+            payload = dict(question=row["query"], reference=row["gt_answer"], keypoints=points,
+                           answer=prediction["answer"])
+            result = await client.chat.completions.create(model=model, temperature=0,
+                response_format={"type": "json_object"}, messages=[
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": json.dumps(payload)}])
+            verdict = json.loads(result.choices[0].message.content)
+            metrics = evaluate(points, prediction["retrieved"], verdict)
+            save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics))
+    export(db, "scores", args.work)
+    scores = list(records(db, "scores").values())
+    summary = {metric: sum(s["metrics"][metric] for s in scores) / len(scores)
+               for metric in scores[0]["metrics"]}
+    report = dict(total_questions=len(qa), scored=len(scores), judge=model, means=summary)
+    (args.work / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["check", "index", "query", "score"])
+    parser.add_argument("--data", type=Path, default=Path("data/chart-mrag"))
+    parser.add_argument("--work", type=Path, default=Path("exp/chart_mrag"))
+    parser.add_argument("--limit", type=int, help="query a reproducible subset of this size")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--mode", choices=["mix", "hybrid", "naive"], default="mix")
+    args = parser.parse_args()
+    if args.limit is not None and (args.stage != "query" or args.limit <= 0):
+        parser.error("--limit requires the query stage and a positive integer")
+    asyncio.run(run(args))
+

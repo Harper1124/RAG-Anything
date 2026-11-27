@@ -70,6 +70,8 @@ tiktoken_cache/
 
 # unit-test files
 test_*
+!tests/test_hierarchy_*.py
+!tests/test_chart_mrag.py
 
 # Cline files
 memory-bank/
@@ -80,3 +82,9 @@ memory-bank/
 CLAUDE.md
 
 exp/
+exp/mmlongbench_doc/logs/
+exp/mmlongbench_doc/output/
+exp/mmlongbench_doc/storage/
+exp/mmlongbench_doc/*.txt
+exp/chart_mrag/
+data/chart-mrag/

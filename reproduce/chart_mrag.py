@@ -1,13 +1,16 @@
 """Chart-MRAG benchmark CLI. See CHART_MRAG.md for server setup."""
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
+import mimetypes
 import os
 import random
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def read_corpus(root):
@@ -100,10 +103,59 @@ def evaluate(points, retrieved, verdict):
     return scores
 
 
+async def check_services(corpus):
+    from openai import AsyncOpenAI
+
+    chat_host = os.getenv("LLM_BINDING_HOST")
+    embed_host = os.getenv("EMBEDDING_BINDING_HOST") or chat_host
+    chat_key = os.getenv("LLM_BINDING_API_KEY")
+    embed_key = os.getenv("EMBEDDING_BINDING_API_KEY") or chat_key
+    image = next(Path(b["img_path"]) for b in corpus.values() if b["type"] == "image")
+    encoded = base64.b64encode(image.read_bytes()).decode("ascii")
+    mime = mimetypes.guess_type(image.name)[0] or "image/png"
+    failures = []
+    for role, host, key in (("LLM", chat_host, chat_key), ("VISION", chat_host, chat_key),
+                            ("EMBEDDING", embed_host, embed_key)):
+        try:
+            model = os.environ[f"{role}_MODEL"]
+            if not host:
+                raise ValueError("missing service URL")
+            url = urlsplit(host)
+            print(f"{role}: {url.hostname}:{url.port or (443 if url.scheme == 'https' else 80)}"
+                  f"{url.path}  model={model}", flush=True)
+            async with AsyncOpenAI(base_url=host, api_key=key, timeout=180, max_retries=0) as client:
+                if role == "EMBEDDING":
+                    result = await client.embeddings.create(model=model, input=["Chart"])
+                    dimension = len(result.data[0].embedding)
+                    if dimension != int(os.environ["EMBEDDING_DIM"]):
+                        raise ValueError(f"returned dimension {dimension} differs from EMBEDDING_DIM")
+                else:
+                    content = "Reply OK."
+                    if role == "VISION":
+                        content = [{"type": "text", "text": "Briefly describe the chart."},
+                                   {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}]
+                    result = await client.chat.completions.create(
+                        model=model, messages=[{"role": "user", "content": content}])
+                    if not result.choices[0].message.content:
+                        raise ValueError("empty response")
+            print(f"{role}: OK", flush=True)
+        except Exception as exc:
+            # HTTP response bodies can contain request data. Only show diagnostic metadata.
+            reason = str(exc) if isinstance(exc, (ValueError, KeyError)) else type(exc).__name__
+            cause = type(exc.__cause__).__name__ if exc.__cause__ else ""
+            failures.append(f"{role}: {reason} {cause} HTTP={getattr(exc, 'status_code', None)}")
+    if failures:
+        raise SystemExit("\n".join(failures))
+
+
 async def run(args):
     from dotenv import load_dotenv
     load_dotenv(".env", override=False)
     corpus = read_corpus(args.data)
+    if args.stage in {"services", "index"}:
+        await check_services(corpus)
+        if args.stage == "services":
+            return
     qa = questions(args.data, gold=args.stage in {"check", "score"})
     if args.stage in {"check", "score"}:
         for row in qa.values():
@@ -132,13 +184,14 @@ async def run(args):
                 digest.update(Path(block["img_path"]).read_bytes())
         settings = {k: os.environ[k] for k in ("LLM_MODEL", "VISION_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM")}
         settings.update({k: os.getenv(k) for k in ("LLM_BINDING_HOST", "EMBEDDING_BINDING_HOST")})
+        settings["EMBEDDING_BINDING_HOST"] = settings["EMBEDDING_BINDING_HOST"] or settings["LLM_BINDING_HOST"]
         bind(db, "index", [settings, digest.hexdigest()])
         index = args.work / "index"
         if args.stage == "query" and not index.is_dir():
             raise ValueError("Run the index stage first")
         index.mkdir(exist_ok=True)
         rag = await build_rag(index, "mineru", os.getenv("LLM_BINDING_API_KEY"),
-                              settings["LLM_BINDING_HOST"], os.getenv("EMBEDDING_BINDING_API_KEY"),
+                              settings["LLM_BINDING_HOST"], os.getenv("EMBEDDING_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY"),
                               settings["EMBEDDING_BINDING_HOST"])
         init = await rag._ensure_lightrag_initialized()
         if not init["success"]:
@@ -236,7 +289,7 @@ async def score(args, db, qa):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["check", "index", "query", "score"])
+    parser.add_argument("stage", choices=["check", "services", "index", "query", "score"])
     parser.add_argument("--data", type=Path, default=Path("data/chart-mrag"))
     parser.add_argument("--work", type=Path, default=Path("exp/chart_mrag"))
     parser.add_argument("--limit", type=int, help="query a reproducible subset of this size")

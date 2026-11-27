@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import random
+import re
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
@@ -103,6 +104,32 @@ def evaluate(points, retrieved, verdict):
     return scores
 
 
+def prepare_chart_images(corpus, work):
+    """Create real JPEGs for the RAG vision adapters' image/jpeg data URLs."""
+    from PIL import Image
+
+    cache = (work / "chart_images").resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    for block in corpus.values():
+        if block["type"] != "image":
+            continue
+        source = Path(block["img_path"])
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        target = cache / f"{source.stem}-{digest}.jpg"
+        if not target.exists():
+            temp = target.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                with Image.open(source) as image:
+                    rgba = image.convert("RGBA")
+                    rgb = Image.new("RGB", image.size, "white")
+                    rgb.paste(rgba, mask=rgba.getchannel("A"))
+                    rgb.save(temp, format="JPEG", quality=98, subsampling=0)
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+        block["img_path"] = str(target)
+
+
 async def check_services(corpus):
     from openai import AsyncOpenAI
 
@@ -140,8 +167,14 @@ async def check_services(corpus):
                         raise ValueError("empty response")
             print(f"{role}: OK", flush=True)
         except Exception as exc:
-            # HTTP response bodies can contain request data. Only show diagnostic metadata.
             reason = str(exc) if isinstance(exc, (ValueError, KeyError)) else type(exc).__name__
+            body = getattr(exc, "body", None)
+            if isinstance(body, dict):
+                detail = body.get("error", body)
+                if isinstance(detail, dict):
+                    detail = detail.get("message")
+                if isinstance(detail, str):
+                    reason += ": " + re.sub(r"[A-Za-z0-9+/=]{64,}", "[omitted]", detail)[:350]
             cause = type(exc.__cause__).__name__ if exc.__cause__ else ""
             failures.append(f"{role}: {reason} {cause} HTTP={getattr(exc, 'status_code', None)}")
     if failures:
@@ -152,6 +185,8 @@ async def run(args):
     from dotenv import load_dotenv
     load_dotenv(".env", override=False)
     corpus = read_corpus(args.data)
+    if args.stage in {"services", "index", "query"}:
+        prepare_chart_images(corpus, args.work)
     if args.stage in {"services", "index"}:
         await check_services(corpus)
         if args.stage == "services":
@@ -228,7 +263,7 @@ async def run(args):
                     raise ValueError(f"Unmapped chunk source: {source}")
                 if source not in evidence:
                     evidence.append(source)
-            answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str(args.data.resolve())], **options)
+            answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str((args.work / "chart_images").resolve())], **options)
             if not isinstance(answer, str) or not answer.strip():
                 raise RuntimeError(f"Empty model answer for {key}")
             save(db, "answers", key, dict(id=key, query=question, answer=answer, retrieved=evidence))

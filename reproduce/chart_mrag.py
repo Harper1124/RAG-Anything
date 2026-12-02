@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sqlite3
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
@@ -192,6 +193,25 @@ async def check_services(corpus):
         raise SystemExit("\n".join(failures))
 
 
+def write_chart_graph(graph, file_name, workspace=""):
+    """Publish a GraphML snapshot only after the entire graph serializes."""
+    import networkx as nx
+
+    for attributes in (graph.nodes.values(), graph.edges.values()):
+        for data in attributes:
+            for key, value in data.items():
+                if isinstance(value, (list, dict)):
+                    data[key] = json.dumps(value, ensure_ascii=False)
+    target = Path(file_name)
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".graphml", delete=False) as tmp:
+        temporary = Path(tmp.name)
+    try:
+        nx.write_graphml(graph, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 async def run(args):
     from dotenv import load_dotenv
     load_dotenv(".env", override=False)
@@ -216,6 +236,8 @@ async def run(args):
     db = sqlite3.connect(args.work / "chart_mrag.sqlite")
     db.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")
     rag = None
+    writer_patch = None
+    write_errors = []
     try:
         if args.stage == "score":
             await score(args, db, qa)
@@ -236,6 +258,19 @@ async def run(args):
         if args.stage == "query" and not index.is_dir():
             raise ValueError("Run the index stage first")
         index.mkdir(exist_ok=True)
+        if args.stage == "index":
+            from unittest.mock import patch
+            from lightrag.kg.networkx_impl import NetworkXStorage
+
+            def checked_write(*args, **kwargs):
+                try:
+                    write_chart_graph(*args, **kwargs)
+                except Exception as exc:
+                    write_errors.append(exc)
+                    raise
+
+            writer_patch = patch.object(NetworkXStorage, "write_nx_graph", staticmethod(checked_write))
+            writer_patch.start()
         rag = await build_rag(index, "mineru", os.getenv("LLM_BINDING_API_KEY"),
                               settings["LLM_BINDING_HOST"], os.getenv("EMBEDDING_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY"),
                               settings["EMBEDDING_BINDING_HOST"])
@@ -249,6 +284,8 @@ async def run(args):
             if args.stage == "query":
                 raise ValueError(f"Index incomplete at {key}; resume the index stage")
             await rag.insert_content_list([block], file_path=key, doc_id=key)
+            if write_errors:
+                raise RuntimeError(f"GraphML write failed while indexing {key}") from write_errors[0]
             if graph_path and Path(graph_path).exists() and Path(graph_path).stat().st_size == 0:
                 raise RuntimeError(f"Empty GraphML after indexing {key}: {graph_path}")
             if not await rag.is_document_fully_processed(key):
@@ -256,6 +293,8 @@ async def run(args):
         if args.stage == "index":
             await rag.finalize_storages()
             rag = None
+            if write_errors:
+                raise RuntimeError("Final GraphML write failed") from write_errors[0]
             if graph_path:
                 verify_graph(graph_path)
             print(f"Indexed {len(corpus)} evidence items")
@@ -288,8 +327,12 @@ async def run(args):
         export(db, "answers", args.work)
     finally:
         db.close()
-        if rag is not None:
-            await rag.finalize_storages()
+        try:
+            if rag is not None:
+                await rag.finalize_storages()
+        finally:
+            if writer_patch is not None:
+                writer_patch.stop()
 
 
 def verify_graph(path):

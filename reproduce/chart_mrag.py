@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -86,6 +87,16 @@ def records(db, stage):
 def bind(db, key, value):
     previous = records(db, "config").get(key)
     if previous is not None and previous != value:
+        if key == "index":
+            saved, saved_digest = previous
+            current, current_digest = value
+            differences = []
+            for field in sorted(saved.keys() | current.keys()):
+                if saved.get(field) != current.get(field):
+                    differences.append(f"{field}: saved={saved.get(field)!r}, current={current.get(field)!r}")
+            if saved_digest != current_digest:
+                differences.append(f"Corpus fingerprint (includes image paths and bytes): saved={saved_digest}, current={current_digest}")
+            raise ValueError("Index configuration changed:\n" + "\n".join(differences))
         raise ValueError(f"{key} changed. Use a fresh --work directory.")
     save(db, "config", key, value)
 
@@ -231,15 +242,22 @@ async def run(args):
         init = await rag._ensure_lightrag_initialized()
         if not init["success"]:
             raise RuntimeError(init.get("error"))
+        graph_path = getattr(rag.lightrag.chunk_entity_relation_graph, "_graphml_xml_file", None)
         for key, block in corpus.items():
             if await rag.is_document_fully_processed(key):
                 continue
             if args.stage == "query":
                 raise ValueError(f"Index incomplete at {key}; resume the index stage")
             await rag.insert_content_list([block], file_path=key, doc_id=key)
+            if graph_path and Path(graph_path).exists() and Path(graph_path).stat().st_size == 0:
+                raise RuntimeError(f"Empty GraphML after indexing {key}: {graph_path}")
             if not await rag.is_document_fully_processed(key):
                 raise RuntimeError(f"Insertion incomplete for {key}")
         if args.stage == "index":
+            await rag.finalize_storages()
+            rag = None
+            if graph_path:
+                verify_graph(graph_path)
             print(f"Indexed {len(corpus)} evidence items")
             return
 
@@ -272,6 +290,16 @@ async def run(args):
         db.close()
         if rag is not None:
             await rag.finalize_storages()
+
+
+def verify_graph(path):
+    has_nodes = False
+    for _, element in ET.iterparse(path, events=("end",)):
+        if element.tag == "{http://graphml.graphdrawing.org/xmlns}node":
+            has_nodes = True
+        element.clear()
+    if not has_nodes:
+        raise ValueError(f"No nodes in persisted graph: {path}")
 
 
 def export(db, stage, work):

@@ -103,10 +103,11 @@ def bind(db, key, value):
 
 
 def evaluate(points, retrieved, verdict):
-    matched = verdict["matched"]
-    if (not isinstance(matched, list) or len(set(matched)) != len(matched)
-            or not set(matched) <= points.keys() or type(verdict["extra"]) is not bool):
-        raise ValueError(f"Invalid judge verdict: {verdict}")
+    matched = verdict.get("matched") if isinstance(verdict, dict) else None
+    if (not isinstance(matched, list) or not all(isinstance(v, str) for v in matched)
+            or len(set(matched)) != len(matched) or not set(matched) <= points.keys()
+            or type(verdict.get("extra")) is not bool):
+        raise ValueError("Expected unique reference IDs in matched and a boolean extra")
     scores = {"coverage": len(matched) / len(points),
               "correctness": int(len(matched) == len(points) and not verdict["extra"])}
     for k in (5, 10):
@@ -355,7 +356,7 @@ def export(db, stage, work):
 
 
 async def score(args, db, qa):
-    from openai import AsyncOpenAI
+    from openai import AsyncOpenAI, BadRequestError
     answers = records(db, "answers")
     if not answers:
         raise ValueError("Run query first")
@@ -366,6 +367,8 @@ async def score(args, db, qa):
     host = os.getenv("JUDGE_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
     bind(db, "judge", [model, host, hashlib.sha256(json.dumps(qa, sort_keys=True).encode()).hexdigest()])
     done = records(db, "scores")
+    failures = []
+    use_schema = True
     instruction = ("Compare the answer's distinct factual keypoints with the reference keypoints. "
                    "Match each answer fact to at most one reference ID. Require correct values, units, "
                    "groups and comparisons. Return JSON with matched (list of fully matched reference "
@@ -380,20 +383,58 @@ async def score(args, db, qa):
             points = get_points(row)
             payload = dict(question=row["query"], reference=row["gt_answer"], keypoints=points,
                            answer=prediction["answer"])
-            result = await client.chat.completions.create(model=model, temperature=0,
-                response_format={"type": "json_object"}, messages=[
-                    {"role": "system", "content": instruction},
-                    {"role": "user", "content": json.dumps(payload)}])
-            verdict = json.loads(result.choices[0].message.content)
-            metrics = evaluate(points, prediction["retrieved"], verdict)
-            save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics))
+            schema = {
+                "type": "object",
+                "properties": {
+                    "matched": {"type": "array", "items": {"type": "string", "enum": list(points)}},
+                    "extra": {"type": "boolean"},
+                },
+                "required": ["matched", "extra"],
+                "additionalProperties": False,
+            }
+            messages = [{"role": "system", "content": instruction},
+                        {"role": "user", "content": json.dumps(payload)}]
+            for attempt in range(3):
+                fmt = {"type": "json_object"}
+                if use_schema:
+                    fmt = {"type": "json_schema", "json_schema": {
+                        "name": "verdict", "strict": True, "schema": schema}}
+                try:
+                    result = await client.chat.completions.create(
+                        model=model, temperature=0, response_format=fmt, messages=messages)
+                except BadRequestError:
+                    if not use_schema:
+                        raise
+                    use_schema = False
+                    print("Retrying with JSON object mode", flush=True)
+                    continue
+                raw = result.choices[0].message.content if result.choices else None
+                try:
+                    verdict = json.loads(raw or "")
+                    metrics = evaluate(points, prediction["retrieved"], verdict)
+                except ValueError as exc:
+                    print(f"{key}: invalid verdict (attempt {attempt + 1}): {exc}", flush=True)
+                    messages.append({"role": "user", "content":
+                        'Return only JSON with keys "matched" (array of IDs, [] if none) '
+                        'and "extra" (true or false). Allowed IDs: ' + json.dumps(list(points))})
+                    continue
+                save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics))
+                break
+            else:
+                failures.append(dict(id=key, response=raw))
     export(db, "scores", args.work)
+    with (args.work / "judge_errors.jsonl").open("w", encoding="utf-8") as out:
+        for failure in failures:
+            print(json.dumps(failure, ensure_ascii=False), file=out)
     scores = list(records(db, "scores").values())
     summary = {metric: sum(s["metrics"][metric] for s in scores) / len(scores)
-               for metric in scores[0]["metrics"]}
-    report = dict(total_questions=len(qa), scored=len(scores), judge=model, means=summary)
+               for metric in scores[0]["metrics"]} if scores else {}
+    report = dict(total_questions=len(qa), answers=len(answers), scored=len(scores),
+                  failed=len(failures), judge=model, means=summary)
     (args.work / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
+    if failures:
+        raise SystemExit("Incomplete scoring. See judge_errors.jsonl and rerun score to retry.")
 
 
 if __name__ == "__main__":

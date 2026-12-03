@@ -102,6 +102,23 @@ def bind(db, key, value):
     save(db, "config", key, value)
 
 
+def evidence_ids(result, corpus):
+    # LightRAG can return {} or None when keyword extraction yields no context.
+    if result is None:
+        return []
+    if result.get("status") in {"failure", "error"}:
+        raise RuntimeError(result.get("message") or "LightRAG retrieval failed")
+    data = result.get("data") or {}
+    evidence = []
+    for chunk in data.get("chunks") or []:
+        source = chunk["file_path"]
+        if source not in corpus:
+            raise ValueError(f"Unmapped chunk source: {source}")
+        if source not in evidence:
+            evidence.append(source)
+    return evidence
+
+
 def evaluate(points, retrieved, verdict):
     matched = verdict.get("matched") if isinstance(verdict, dict) else None
     if (not isinstance(matched, list) or not all(isinstance(v, str) for v in matched)
@@ -312,15 +329,9 @@ async def run(args):
             question = qa[key]["query"]
             options = dict(chunk_top_k=10, enable_rerank=False)
             result = await rag.lightrag.aquery_data(question, QueryParam(mode=args.mode, **options))
-            if result.get("status") == "failure":
-                raise RuntimeError(result.get("message"))
-            evidence = []
-            for chunk in result["data"]["chunks"]:
-                source = chunk["file_path"]
-                if source not in corpus:
-                    raise ValueError(f"Unmapped chunk source: {source}")
-                if source not in evidence:
-                    evidence.append(source)
+            evidence = evidence_ids(result, corpus)
+            if not evidence:
+                print(f"{key}: no retrieval chunks; continuing with {args.mode} generation", flush=True)
             answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str((args.work / "chart_images").resolve())], **options)
             if not isinstance(answer, str) or not answer.strip():
                 raise RuntimeError(f"Empty model answer for {key}")
@@ -430,6 +441,7 @@ async def score(args, db, qa):
     summary = {metric: sum(s["metrics"][metric] for s in scores) / len(scores)
                for metric in scores[0]["metrics"]} if scores else {}
     report = dict(total_questions=len(qa), answers=len(answers), scored=len(scores),
+                  empty_retrieval=sum(not row["retrieved"] for row in answers.values()),
                   failed=len(failures), judge=model, means=summary)
     (args.work / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))

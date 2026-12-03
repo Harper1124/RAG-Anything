@@ -34,6 +34,8 @@ EMBEDDING_DIM=1024
 JUDGE_MODEL=your-judge-model
 ```
 
+评分优先读取 JUDGE_MODEL，留空时沿用 EVALUATION_MODEL。首次评分会记录裁判配置，续跑时使用同一个裁判。
+
 裁判默认复用文本模型的服务和密钥，也可设置 JUDGE_BINDING_HOST 和 JUDGE_BINDING_API_KEY。check 只读取本地文件。index 会对整份语料调用模型并产生费用。先在全语料索引上随机抽 40 题，再扩展到全量。
 
 ```bash

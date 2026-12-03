@@ -359,7 +359,10 @@ async def score(args, db, qa):
     answers = records(db, "answers")
     if not answers:
         raise ValueError("Run query first")
-    model = os.environ["JUDGE_MODEL"]
+    model = os.getenv("JUDGE_MODEL", "").strip() or os.getenv("EVALUATION_MODEL", "").strip()
+    if not model:
+        raise SystemExit("Set JUDGE_MODEL or EVALUATION_MODEL in .env before running score.")
+    print(f"Scoring {len(answers)} answers with {model}", flush=True)
     host = os.getenv("JUDGE_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
     bind(db, "judge", [model, host, hashlib.sha256(json.dumps(qa, sort_keys=True).encode()).hexdigest()])
     done = records(db, "scores")

@@ -4,10 +4,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from reproduce.chart_mrag import bind, evaluate, export, get_points, read_corpus, records, save
+from reproduce.chart_mrag import bind, evaluate, evidence_ids, export, get_points, read_corpus, records, save
 
 
 class ChartMRAGTests(unittest.TestCase):
+    def test_missing_retrieval_data(self):
+        corpus = {"chart": {}, "paragraph": {}}
+        for result in (None, {}, {"data": None}, {"data": {}}, {"data": {"chunks": None}}):
+            self.assertEqual(evidence_ids(result, corpus), [])
+        chunks = [{"file_path": key} for key in ("chart", "paragraph", "chart")]
+        self.assertEqual(evidence_ids({"data": {"chunks": chunks}}, corpus), ["chart", "paragraph"])
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            evidence_ids({"status": "failure", "message": "offline"}, corpus)
+        metrics = evaluate({"chart": "A"}, [], {"matched": ["chart"], "extra": False})
+        self.assertEqual(metrics["fraction_recalled@10"], 0)
+        self.assertEqual(metrics["correctness"], 1)
+
     def test_corpus_and_scoring(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -38,12 +50,13 @@ class ChartMRAGTests(unittest.TestCase):
             try:
                 db.execute("CREATE TABLE records(stage,id,value,PRIMARY KEY(stage,id))")
                 bind(db, "query", ["mix", 42, "digest"])
-                save(db, "answers", "q", {"id": "q"})
+                save(db, "answers", "q", {"id": "q", "answer": "中文\ud83d\udcca\ud800X\udc00"})
+                self.assertEqual(records(db, "answers")["q"]["answer"], "中文📊�X�")
                 bind(db, "query", ["mix", 42, "digest"])
                 with self.assertRaisesRegex(ValueError, "changed"):
                     bind(db, "query", ["naive", 42, "digest"])
                 export(db, "answers", root)
-                self.assertEqual(json.loads((root / "answers.jsonl").read_text()),
+                self.assertEqual(json.loads((root / "answers.jsonl").read_text(encoding="utf-8")),
                                  records(db, "answers")["q"])
             finally:
                 db.close()

@@ -73,10 +73,19 @@ def get_points(row):
     return points
 
 
+def result_json(value):
+    text = json.dumps(value, ensure_ascii=False)
+    # Model output may contain UTF-16 code units. Join valid pairs and
+    # replace only unpaired surrogates before SQLite or UTF-8 file writes.
+    if re.search(r"[\ud800-\udfff]", text):
+        text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return text
+
+
 def save(db, stage, key, value):
     with db:
         db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?)",
-                   (stage, key, json.dumps(value, ensure_ascii=False)))
+                   (stage, key, result_json(value)))
 
 
 def records(db, stage):
@@ -362,7 +371,7 @@ def export(db, stage, work):
     temp = path.with_suffix(".tmp")
     with temp.open("w", encoding="utf-8") as out:
         for row in records(db, stage).values():
-            print(json.dumps(row, ensure_ascii=False), file=out)
+            print(result_json(row), file=out)
     temp.replace(path)
 
 
@@ -436,7 +445,7 @@ async def score(args, db, qa):
     export(db, "scores", args.work)
     with (args.work / "judge_errors.jsonl").open("w", encoding="utf-8") as out:
         for failure in failures:
-            print(json.dumps(failure, ensure_ascii=False), file=out)
+            print(result_json(failure), file=out)
     scores = list(records(db, "scores").values())
     summary = {metric: sum(s["metrics"][metric] for s in scores) / len(scores)
                for metric in scores[0]["metrics"]} if scores else {}

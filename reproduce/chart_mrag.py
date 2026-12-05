@@ -390,7 +390,10 @@ async def score(args, db, qa):
     print(f"Resuming with {len(done)} saved scores", flush=True)
     consecutive_failures = 0
     failures = []
-    use_schema = True
+    response_mode = os.getenv("JUDGE_RESPONSE_FORMAT", "json_schema").strip().lower()
+    if response_mode not in {"json_schema", "json_object", "text"}:
+        raise SystemExit("JUDGE_RESPONSE_FORMAT must be json_schema, json_object or text")
+    print(f"Judge response format: {response_mode}", flush=True)
     instruction = ("Compare the answer's distinct factual keypoints with the reference keypoints. "
                    "Match each answer fact to at most one reference ID. Require correct values, units, "
                    "groups and comparisons. Return JSON with matched (list of fully matched reference "
@@ -422,13 +425,15 @@ async def score(args, db, qa):
             raw = None
             service_error = None
             for attempt in range(3):
-                fmt = {"type": "json_object"}
-                if use_schema:
-                    fmt = {"type": "json_schema", "json_schema": {
+                options = {}
+                if response_mode == "json_schema":
+                    options["response_format"] = {"type": "json_schema", "json_schema": {
                         "name": "verdict", "strict": True, "schema": schema}}
+                elif response_mode == "json_object":
+                    options["response_format"] = {"type": "json_object"}
                 try:
                     result = await client.chat.completions.create(
-                        model=model, temperature=0, response_format=fmt, messages=messages)
+                        model=model, temperature=0, messages=messages, **options)
                 except (InternalServerError, APIConnectionError, RateLimitError) as exc:
                     service_error = f"{type(exc).__name__}: {str(exc)[:350]}"
                     print(f"{key} (attempt {attempt + 1}/3): {service_error}", flush=True)
@@ -436,16 +441,19 @@ async def score(args, db, qa):
                         await asyncio.sleep(10 * 2**attempt)
                     continue
                 except BadRequestError:
-                    if not use_schema:
+                    if response_mode != "json_schema":
                         raise
-                    use_schema = False
+                    response_mode = "json_object"
                     print("Retrying with JSON object mode", flush=True)
                     continue
                 service_error = None
                 consecutive_failures = 0
                 raw = result.choices[0].message.content if result.choices else None
                 try:
-                    verdict = json.loads(raw or "")
+                    content = (raw or "").strip()
+                    if content.startswith("```") and content.endswith("```"):
+                        content = re.sub(r"^```(?:json)?\s*", "", content[:-3], flags=re.I)
+                    verdict = json.loads(content)
                     metrics = evaluate(points, prediction["retrieved"], verdict)
                 except ValueError as exc:
                     print(f"{key}: invalid verdict (attempt {attempt + 1}): {exc}", flush=True)
@@ -453,7 +461,8 @@ async def score(args, db, qa):
                         'Return only JSON with keys "matched" (array of IDs, [] if none) '
                         'and "extra" (true or false). Allowed IDs: ' + json.dumps(list(points))})
                     continue
-                save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics))
+                save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics,
+                                            response_format=response_mode))
                 break
             else:
                 if service_error:

@@ -376,7 +376,7 @@ def export(db, stage, work):
 
 
 async def score(args, db, qa):
-    from openai import AsyncOpenAI, BadRequestError
+    from openai import AsyncOpenAI, BadRequestError, APIConnectionError, InternalServerError, RateLimitError
     answers = records(db, "answers")
     if not answers:
         raise ValueError("Run query first")
@@ -387,13 +387,18 @@ async def score(args, db, qa):
     host = os.getenv("JUDGE_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
     bind(db, "judge", [model, host, hashlib.sha256(json.dumps(qa, sort_keys=True).encode()).hexdigest()])
     done = records(db, "scores")
+    print(f"Resuming with {len(done)} saved scores", flush=True)
+    consecutive_failures = 0
     failures = []
     use_schema = True
     instruction = ("Compare the answer's distinct factual keypoints with the reference keypoints. "
                    "Match each answer fact to at most one reference ID. Require correct values, units, "
                    "groups and comparisons. Return JSON with matched (list of fully matched reference "
                    "IDs) and extra (boolean: any additional unmatched or erroneous answer keypoint).")
-    async with AsyncOpenAI(base_url=host, api_key=os.getenv("JUDGE_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY")) as client:
+    async with AsyncOpenAI(
+        base_url=host, max_retries=0,
+        api_key=os.getenv("JUDGE_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY"),
+    ) as client:
         for key, prediction in answers.items():
             if key in done:
                 continue
@@ -414,6 +419,8 @@ async def score(args, db, qa):
             }
             messages = [{"role": "system", "content": instruction},
                         {"role": "user", "content": json.dumps(payload)}]
+            raw = None
+            service_error = None
             for attempt in range(3):
                 fmt = {"type": "json_object"}
                 if use_schema:
@@ -422,12 +429,20 @@ async def score(args, db, qa):
                 try:
                     result = await client.chat.completions.create(
                         model=model, temperature=0, response_format=fmt, messages=messages)
+                except (InternalServerError, APIConnectionError, RateLimitError) as exc:
+                    service_error = f"{type(exc).__name__}: {str(exc)[:350]}"
+                    print(f"{key} (attempt {attempt + 1}/3): {service_error}", flush=True)
+                    if attempt < 2:
+                        await asyncio.sleep(10 * 2**attempt)
+                    continue
                 except BadRequestError:
                     if not use_schema:
                         raise
                     use_schema = False
                     print("Retrying with JSON object mode", flush=True)
                     continue
+                service_error = None
+                consecutive_failures = 0
                 raw = result.choices[0].message.content if result.choices else None
                 try:
                     verdict = json.loads(raw or "")
@@ -441,7 +456,14 @@ async def score(args, db, qa):
                 save(db, "scores", key, dict(id=key, verdict=verdict, metrics=metrics))
                 break
             else:
-                failures.append(dict(id=key, response=raw))
+                if service_error:
+                    failures.append(dict(id=key, error=service_error))
+                    consecutive_failures += 1
+                    if consecutive_failures >= 3:
+                        print("Judge unavailable for three consecutive questions. Stopping.", flush=True)
+                        break
+                else:
+                    failures.append(dict(id=key, response=raw))
     export(db, "scores", args.work)
     with (args.work / "judge_errors.jsonl").open("w", encoding="utf-8") as out:
         for failure in failures:
@@ -451,7 +473,8 @@ async def score(args, db, qa):
                for metric in scores[0]["metrics"]} if scores else {}
     report = dict(total_questions=len(qa), answers=len(answers), scored=len(scores),
                   empty_retrieval=sum(not row["retrieved"] for row in answers.values()),
-                  failed=len(failures), judge=model, means=summary)
+                  failed=len(failures), pending=len(answers) - len(scores) - len(failures),
+                  judge=model, means=summary)
     (args.work / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     if failures:

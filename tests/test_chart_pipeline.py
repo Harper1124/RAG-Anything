@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from raganything_chart import FIELDS, extract, image_payload, normalize_nested, parse_response, slot_mode
+from raganything_chart import PROMPTS, SYSTEM
+from raganything_chart.response_json import decode
 from reproduce.chart_pipeline import compare, diagnose, offline, online, run
 
 NESTED = dict(
@@ -131,6 +133,53 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         record = parse_response(json.dumps(payload), "A", mode="hierarchical")
         self.assertEqual(record["status"], "ok")
         self.assertIn("age 18+", record["observations"][0]["assertion"])
+
+    def test_prompts_have_no_example_facts(self):
+        for prompt in PROMPTS.values():
+            for token in ("Canada", "transport", "18-29", "52%", "blue bar", "S1"):
+                self.assertNotIn(token, SYSTEM + prompt)
+
+    def test_json_repairs_are_string_aware(self):
+        literal = 'https://chart.test/a//b /* keep */ "quote" ,} #fff'
+        raw = '{"label":' + json.dumps(literal) + ', // note\n"n":[1,/* note */],}'
+        value, changes = decode(raw)
+        self.assertEqual(value, {"label": literal, "n": [1]})
+        self.assertEqual(changes, ["comment", "trailing_comma"])
+        self.assertEqual(decode(json.dumps(value)), (value, []))
+        with self.assertRaises(json.JSONDecodeError):
+            decode('{"observations":[{"subject":"broken" // incomplete')
+
+    def test_cache_period_quote_and_comment(self):
+        raw = json.dumps(HIER, indent=2).replace('"2023"', '"Apr \'23\'')
+        raw = raw.replace('"blue",', '"blue", // color')
+        result = parse_response(raw, "x", mode="hierarchical")
+        self.assertEqual(result["json_repairs"], ["comment", "period_quote"])
+        self.assertEqual(result["observations"][0]["slots"]["qualifiers"]["time"], "Apr '23")
+
+    def test_label_reference_requires_unique_match(self):
+        row = {"subject": "Group", "series": "Total", "value": 3, "mark": 1989}
+        payload = dict(HIER, series=[{"id": "T", "label": "Total"}], observations=[row])
+        result = parse_response(json.dumps(payload), "x", mode="hierarchical")
+        self.assertEqual(result["observations"][0]["slots"]["source"]["mark"], "1989")
+        payload["series"] = [{"id": "T", "label": "Total favorable"},
+                             {"id": "U", "label": "Total unfavorable"}]
+        result = parse_response(json.dumps(payload), "x", mode="hierarchical")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("ambiguous", result["errors"][0]["reason"])
+
+    def test_year_axis_requires_point_binding(self):
+        chart = dict(type="line", metric="Share", x_axis=["1989", "2000", "2010", "2021"],
+                     y_axis=[0, 50], unit="%")
+        point = dict(subject=None, series="S1", value=28)
+        payload = dict(chart=chart, series=[dict(id="S1", label="Mothers")],
+                       observations=[point, dict(point, x=1989), dict(point, mark="2000", value=23)])
+        record = parse_response(json.dumps(payload), "line", mode="hierarchical")
+        self.assertEqual(record["status"], "partial")
+        self.assertIn("exact year", record["errors"][0]["reason"])
+        rows = [obs["slots"] for obs in record["observations"]]
+        self.assertEqual([s["qualifiers"]["time"] for s in rows], ["1989", "2000"])
+        self.assertEqual(rows[0]["visual"]["y_axis"], "0 | 50")
+        self.assertEqual(rows[0]["subject"]["name"], "Mothers")
 
     def test_nested_chart_layout(self):
         nested = {"chart": dict(HIER["chart"], series=HIER["series"],

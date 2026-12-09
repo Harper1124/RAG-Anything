@@ -38,6 +38,20 @@ cat exp/chart_jpeg_probe/errors.jsonl
 
 若本地解码成功且两种格式均被拒绝，请检查服务是否加载了视觉模型、是否接受 OpenAI 兼容的 image_url 数据 URI，以及网关是否改写了图片字段。保留服务端报错日志，避免公开密钥或完整图片请求体。
 
+## 提示词更新后的复测
+
+两组提示词只给字段约束，不含具体业务示例。旧缓存回放只能检验解析修复，无法去掉旧提示词对模型响应的影响。要比较新提示词，分别使用新目录重新提取。以下命令以服务器实际的十张图片目录为准，先用文件名确认选中的是同一批。
+
+```bash
+for mode in simple hierarchical; do
+  python -m reproduce.chart_pipeline extract --data /data/chart-mrag/images --work "exp/chart_${mode}_clean" --slot-mode "$mode" --image-format jpeg --limit 10
+done
+```
+
+解析器优先读取严格 JSON。失败时仅处理字符串外的行注释、块注释、尾逗号，以及已识别的月份缩写年份闭合引号错误。charts.jsonl 的 json_repairs 记录修复类型，cache 保留未改写的原始响应。回放在原工作目录内重写导出文件，保留实验基线时请先复制工作目录。
+
+程序只把唯一匹配的系列标签映射到已声明 ID。多个方向共用模糊总计名称时保留错误。坐标轴可以是标量数组，仅有年份轴且数据点没有明确绑定年份时，不按位置推算。建议检查 errors.jsonl 中的具体字段和行号。
+
 ## 复跑与输出
 
 ```bash

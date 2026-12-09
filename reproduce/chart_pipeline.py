@@ -29,16 +29,23 @@ def report(record):
     print(record["chart_id"], record["status"], len(record["observations"]), detail, flush=True)
 
 
-def diagnose(work, limit):
-    """Inspect cached requests even if the extraction batch was interrupted."""
-    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
-    found = 0
+def matching_caches(work, manifest):
     for path in sorted((work / "cache").glob("*.json")):
         cache = json.loads(path.read_text(encoding="utf-8"))
         record = cache["record"]
         key = record["chart_id"]
         if path.stem != digest([manifest, key, record["sha256"]]):
             continue
+        yield cache
+
+
+def diagnose(work, limit):
+    """Inspect cached requests even if the extraction batch was interrupted."""
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    found = 0
+    for cache in matching_caches(work, manifest):
+        record = cache["record"]
+        key = record["chart_id"]
         if record["status"] == "ok":
             continue
         report(record)
@@ -88,8 +95,14 @@ def offline(work, replay):
         raise ValueError("Incompatible chart schema. Run extract with a new --work directory.")
     mode = manifest["slot_mode"]
     records = []
-    for line in (work / "charts.jsonl").read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
+    charts = work / "charts.jsonl"
+    if replay and not charts.exists():
+        print("Interrupted run: recovering available cached charts only.")
+        inputs = sorted((c["record"] for c in matching_caches(work, manifest)),
+                        key=lambda r: r["chart_id"])
+    else:
+        inputs = map(json.loads, charts.read_text(encoding="utf-8").splitlines())
+    for record in inputs:
         key = record["chart_id"]
         if record.get("schema_version") != VERSION or record.get("slot_mode") != mode:
             raise ValueError("Incompatible chart schema. Run extract with a new --work directory.")
@@ -98,11 +111,12 @@ def offline(work, replay):
                 or cache["record"]["sha256"] != record["sha256"]):
             raise ValueError(f"Wrong cache for {key}")
         choices = []
+        parse_errors = []
         for raw in cache["raw"]:
             try:
                 choices.append(parse_response(raw, key, mode=mode))
-            except ValueError:
-                continue
+            except ValueError as exc:
+                parse_errors.append({"reason": str(exc)})
         if choices:
             rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
             if replay:
@@ -111,6 +125,10 @@ def offline(work, replay):
                 raise ValueError(f"Invalid assertion in {key}")
         elif record["observations"]:
             raise ValueError(f"Missing raw response for {key}")
+        elif replay and parse_errors:
+            record["errors"] = parse_errors
+        if replay:
+            report(record)
         expected = "failed" if not record["observations"] else "partial" if record["errors"] else "ok"
         if record["status"] != expected or record["schema_version"] != VERSION:
             raise ValueError(f"Invalid status or schema in {key}")

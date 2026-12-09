@@ -132,6 +132,34 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["status"], "ok")
         self.assertIn("age 18+", record["observations"][0]["assertion"])
 
+    def test_nested_chart_layout(self):
+        nested = {"chart": dict(HIER["chart"], series=HIER["series"],
+                                observations=HIER["observations"], incomplete=False)}
+        record = parse_response(json.dumps(nested), "A", mode="hierarchical")
+        sibling = parse_response(json.dumps(HIER), "A", mode="hierarchical")
+        self.assertEqual(record["observations"], sibling["observations"])
+        self.assertEqual(record["extraction"], nested)
+        nested["chart"]["incomplete"] = True
+        self.assertEqual(parse_response(json.dumps(nested), "A", mode="hierarchical")["status"],
+                         "partial")
+        with self.assertRaisesRegex(ValueError, "conflicting observations"):
+            parse_response(json.dumps(dict(nested, observations=[])), "A", mode="hierarchical")
+
+    async def test_recover_nested_failed_cache(self):
+        args = self.setup_paths()
+        args.slot_mode = "hierarchical"
+        nested = {"chart": dict(HIER["chart"], series=HIER["series"],
+                                observations=HIER["observations"], incomplete=False)}
+        vision = AsyncMock(return_value=json.dumps(nested))
+        with patch("raganything_chart.parse_response",
+                   side_effect=ValueError("expected an observations array")):
+            self.assertEqual(await run(args, vision), 1)
+        self.assertEqual(offline(args.work, True), 0)
+        self.assertEqual(offline(args.work, False), 0)
+        row = json.loads((args.work / "observations.jsonl").read_text(encoding="utf-8"))
+        self.assertIn("52.00%", row["assertion"])
+        vision.assert_awaited_once()
+
     async def test_diagnose_without_export(self):
         args = self.setup_paths()
         args.slot_mode = "hierarchical"
@@ -142,6 +170,8 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(diagnose(args.work, 1), 0)
         self.assertIn("Model output truncated", stream.getvalue())
         self.assertIn("Cached responses: 1", stream.getvalue())
+        self.assertEqual(offline(args.work, True), 1)
+        self.assertTrue((args.work / "charts.jsonl").exists())
 
     async def test_mode_isolation(self):
         args = self.setup_paths()

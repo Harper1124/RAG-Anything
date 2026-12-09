@@ -243,6 +243,29 @@ def series_index(payload):
     return index
 
 
+def hierarchy_layout(payload):
+    """Read both sibling arrays and arrays inside chart without changing raw output."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("chart"), dict):
+        raise ValueError("hierarchical mode requires a chart object")
+    chart = payload["chart"]
+    layout = dict(payload)
+    for name in ("series", "observations"):
+        if name in chart:
+            if name in payload and payload[name] != chart[name]:
+                raise ValueError(f"conflicting {name} and chart.{name}")
+            layout[name] = chart[name]
+    layout["incomplete"] = (
+        payload.get("incomplete", False) is not False
+        or chart.get("incomplete", False) is not False
+    )
+    if not isinstance(layout.get("observations"), list):
+        raise ValueError(
+            "expected observations or chart.observations array; "
+            f"root keys={list(payload)[:10]}, chart keys={list(chart)[:15]}"
+        )
+    return layout
+
+
 def expand(chart, series, row, source):
     if not isinstance(row, dict):
         raise ValueError("expected an observation object")
@@ -309,6 +332,9 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
         payload = {"observations": [payload]}
     elif isinstance(payload, list):
         payload = {"observations": payload}
+    native = payload
+    if mode == "hierarchical":
+        payload = hierarchy_layout(payload)
     if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
         raise ValueError("expected an observations array")
     source = dict(chart_id=chart_id, doc_id=doc_id, page_idx=page_idx)
@@ -340,7 +366,7 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
     if not rows:
         errors.append({"reason": "no usable observations"})
     return dict(chart_id=chart_id, schema_version=VERSION, slot_mode=mode,
-                extraction=payload, observations=rows,
+                extraction=native, observations=rows,
                 errors=errors, status="failed" if not rows else "partial" if errors else "ok")
 
 

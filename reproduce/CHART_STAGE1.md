@@ -60,26 +60,56 @@ python -m reproduce.chart_pipeline extract --data data/my_charts --work exp/char
 | errors.jsonl | 无法解析、冲突、不可读或不完整的条目及原因 |
 | summary.json | 本轮图数、断言数及出现过的状态计数 |
 
-## 六类槽位（schema_version 2）
+## 两种槽位模式（schema_version 3）
 
-新版需要重新读图。请用新的 --work 目录，旧版七字段缓存缺少独立限定条件，不能通过 replay 补全。以下为不含时间限定的合成观测示例，仅展示 slots。
+在根目录 .env 中写 CHART_SLOT_MODE=simple 或 CHART_SLOT_MODE=hierarchical。默认 simple。独立提取的优先顺序为 --slot-mode、进程环境变量、.env、默认值。validate 和 replay 按 manifest.json 记录的模式读取，切换环境变量不会改变旧实验。旧版 schema 2 需要重新提取。
+
+### 简写模式 simple
+
+模型只输出 observations，每个数据点包含五个短文本字段。Python 用可信的输入元数据补齐 source，避免反复让模型生成文档 ID、图表 ID 或页码。visual 和 qualifiers 可为空，无时间限定时保留其他条件。数值和单位保留在同一字符串。示例为程序生成的 slots。
 
 ```json
 {
-  "source": {"doc_id":null,"chart_id":"a.png","page_idx":null,"mark":"18–29 / Favorable"},
-  "visual": {"chart_type":"bar","color":"blue","legend":"Favorable","x_axis":"%","y_axis":"Age"},
-  "subject": {"name":"Adults aged 18–29","type":"population"},
-  "metric": {"target":"Public transit","statistic":"share","direction":"Favorable"},
-  "qualifiers": {"time":null,"time_status":"not_specified","geography":"Canada","denominator":"Canadian respondents aged 18–29","filters":["age 18–29"]},
-  "value": {"number":52,"unit":"%","precision":0,"read_method":"printed"}
+  "source":{"doc_id":null,"chart_id":"a.png","page_idx":null},
+  "visual":"blue bar",
+  "subject":"Adults aged 18-29",
+  "metric":"Favorable view of public transport",
+  "qualifiers":"Canadian respondents aged 18-29",
+  "value":"52%"
 }
 ```
 
-- source 的文档 ID、图表 ID 和页索引由调用方提供，独立图片没有文档或页码时留空。mark 描述行和系列等图元位置。
-- visual 保留图内视觉编码。subject 表示被测对象或子群，metric 分离测量目标、统计量和回答方向。
-- qualifiers 的子字段互相独立。time_status 可取 specified（有明确统计期）、not_specified（图中未注明）、not_applicable（时间不适用）、unreadable（有日期但看不清）。后三种均写 time=null，不进入断言文本。不因缺时间丢弃有效观测。两个空时间不能证明同期，也不能用于跨年计算。
-- filters 为字符串数组，[] 表示无额外筛选，null 表示未知。模型可在 shared 中提供图级 visual、metric 和 qualifiers，行内字段优先，显式 null 清除继承值。不同子群须分别确定分母。导出时每条观测展开六组槽位。
-- value 的 precision 是图中印刷数值的小数位数，未知时为 null。首版只接受 printed，百分数按 52 和 % 表示。相同定位及口径的冲突读数隔离。obs_id 取决于来源、语义、视觉、限定和单位，修订读数不改变 ID。
+### 分层模式 hierarchical
+
+模型输出下面三层。程序从图表到系列再到观测，依次逐字段覆盖 qualifiers 和 unit。省略字段时继承，显式 null 清空，filters 整组替换。系列 ID 必须唯一，未知引用的观测隔离。统计总体 population 和子群分母 denominator 分开。无时间时不生成时间断言。
+
+```json
+{
+  "chart":{"type":"bar","metric":"Opinion of public transport","unit":"%",
+           "qualifiers":{"geography":"Canada","population":"Canadian adults"}},
+  "series":[{"id":"S1","label":"Favorable","color":"blue"}],
+  "observations":[{"subject":"Adults aged 18-29","series":"S1","value":"52",
+                   "qualifiers":{"denominator":"Canadian respondents aged 18-29"}}],
+  "incomplete":false
+}
+```
+
+两种模式的原生 JSON 均保存在 charts.jsonl 的 extraction 字段。observations.jsonl 逐行保存 slot_mode、来源、obs_id、slots 和 assertion。分层模式的 slots 已展开为六组结构化信息，断言包含主体、测量指标、系列标签、数值及其适用条件。不同模式的 obs_id 不能用于逐点匹配。
+
+### 同图对照实验
+
+在同一目录下按相同顺序抽图，固定模型、图片传输、重试和输出预算。不同模式使用独立工作目录，程序拒绝跨模式复用。以下用命令行覆盖 .env，方便连续执行。
+
+```bash
+for mode in simple hierarchical; do
+  python -m reproduce.chart_pipeline extract --slot-mode "$mode" --data data/my_charts --work "exp/s1_$mode" --image-format jpeg --limit 10
+  python -m reproduce.chart_pipeline validate --work "exp/s1_$mode"
+done
+python -m reproduce.chart_pipeline compare --work exp/s1_simple --other-work exp/s1_hierarchical > exp/s1_compare.jsonl
+head -n 1 exp/s1_compare.jsonl | python -m json.tool --no-ensure-ascii
+```
+
+compare 不调用模型。它核对文件相对路径和图片 SHA-256，再按图列出两侧的状态、有效断言数和断言文本，失败图片也保留。人工对照原图按图元和系列一对一匹配。准确率用正确断言数除以生成断言数，完整率用正确覆盖的图元数除以人工确认的目标图元数。建议单独统计重复行、漏掉的系列、主体错绑和限定条件遗漏。断言数量不能直接代表准确率或完整率。
 
 ok 表示结构校验通过，partial 表示保留可用行且仍需复核，failed 表示无可用断言。任一 failed 导致非零退出码，处理其他图后仍汇总导出。validate 检查 charts.jsonl 的字段、观测 ID、断言文本和状态一致性，不判断数值是否符合原图。人工核对时重点看漏行、标签错绑、分母和单位。原始响应及图片路径可能包含私有信息，按数据权限保管。
 
@@ -101,4 +131,4 @@ await rag.insert_content_list(
 )
 ```
 
-chart_id 应全局唯一。图表专用记录写到 LightRAG 工作目录的 chart_records/。没有可用观测时退回原图片描述。Chart-MRAG 的 read_corpus 在 ENABLE_CHART_PROCESSING=true 时自动为图表加标记。若需直接运行基准，按 CHART_MRAG.md 准备服务及完整数据并使用新的 --work。该路径会调用原有通用实体抽取，独立 CLI 的缓存不自动用于基准。阶段一不包含专门的跨图实体对齐、图扩展或问答评测。
+chart_id 应全局唯一。图表专用记录写到 LightRAG 工作目录的 chart_records/<模式>/。两种模式建图时使用不同的 LightRAG 工作目录。没有可用观测时退回原图片描述。Chart-MRAG 的 read_corpus 在 ENABLE_CHART_PROCESSING=true 时自动为图表加标记。若需直接运行基准，按 CHART_MRAG.md 准备服务及完整数据并使用新的 --work。该路径会调用原有通用实体抽取，独立 CLI 的缓存不自动用于基准。阶段一不包含专门的跨图实体对齐、图扩展或问答评测。

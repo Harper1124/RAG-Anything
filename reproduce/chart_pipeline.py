@@ -9,8 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from raganything_chart import (
-    PROMPT, SYSTEM, VERSION, assertion, digest, extract, normalize, observation_id,
-    parse_response,
+    MODES, PROMPTS, SYSTEM, VERSION, digest, extract, parse_response, slot_mode,
 )
 
 
@@ -30,7 +29,7 @@ def export(work, records):
 
     lines("charts.jsonl", records)
     lines("observations.jsonl", (
-        dict(chart_id=r["chart_id"], image=r["image"], **row)
+        dict(chart_id=r["chart_id"], image=r["image"], slot_mode=r["slot_mode"], **row)
         for r in records for row in r["observations"]
     ))
     lines("errors.jsonl", (
@@ -38,7 +37,7 @@ def export(work, records):
         for r in records for err in r["errors"]
     ))
     counts = Counter(r["status"] for r in records)
-    summary = dict(charts=len(records), observations=sum(
+    summary = dict(slot_mode=records[0]["slot_mode"], charts=len(records), observations=sum(
         len(r["observations"]) for r in records), **counts)
     write(work / "summary.json", dump(summary))
     print(dump(summary))
@@ -46,33 +45,35 @@ def export(work, records):
 
 
 def offline(work, replay):
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("slot_mode") not in MODES or manifest.get("schema") != VERSION:
+        raise ValueError("Incompatible chart schema. Run extract with a new --work directory.")
+    mode = manifest["slot_mode"]
     records = []
     for line in (work / "charts.jsonl").read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
         key = record["chart_id"]
-        if record.get("schema_version") != VERSION:
+        if record.get("schema_version") != VERSION or record.get("slot_mode") != mode:
             raise ValueError("Incompatible chart schema. Run extract with a new --work directory.")
-        if replay:
-            cache = json.loads((work / record["cache"]).read_text(encoding="utf-8"))
-            choices = []
-            for raw in cache["raw"]:
-                try:
-                    choices.append(parse_response(raw, key))
-                except ValueError:
-                    continue
-            if choices:
-                record.update(max(choices, key=lambda r: (
-                    r["status"] == "ok", len(r["observations"]))))
-        seen = set()
-        for obs in record["observations"]:
-            slots = normalize(obs["slots"])
-            oid = observation_id(key, slots)
-            if (slots["source"]["chart_id"] != key or obs["obs_id"] != oid
-                    or oid in seen or slots != obs["slots"]
-                    or assertion(slots) != obs["assertion"]):
+        cache = json.loads((work / record["cache"]).read_text(encoding="utf-8"))
+        if (cache["record"]["slot_mode"] != mode or cache["record"]["chart_id"] != key
+                or cache["record"]["sha256"] != record["sha256"]):
+            raise ValueError(f"Wrong cache for {key}")
+        choices = []
+        for raw in cache["raw"]:
+            try:
+                choices.append(parse_response(raw, key, mode=mode))
+            except ValueError:
+                continue
+        if choices:
+            rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
+            if replay:
+                record.update(rebuilt)
+            elif any(rebuilt[field] != record.get(field) for field in ("observations", "extraction")):
                 raise ValueError(f"Invalid assertion in {key}")
-            seen.add(oid)
-        expected = "failed" if not seen else "partial" if record["errors"] else "ok"
+        elif record["observations"]:
+            raise ValueError(f"Missing raw response for {key}")
+        expected = "failed" if not record["observations"] else "partial" if record["errors"] else "ok"
         if record["status"] != expected or record["schema_version"] != VERSION:
             raise ValueError(f"Invalid status or schema in {key}")
         records.append(record)
@@ -82,6 +83,36 @@ def offline(work, replay):
         return export(work, records)
     print(f"Validated {len(records)} charts; failed={sum(r['status']=='failed' for r in records)}")
     return int(any(r["status"] == "failed" for r in records))
+
+
+def compare(work, other):
+    """Pair the same input images for human review, including failed extractions."""
+    runs = {}
+    for path in (work, other):
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        mode = manifest.get("slot_mode")
+        if mode not in MODES or mode in runs or manifest.get("schema") != VERSION:
+            raise ValueError("Use one simple and one hierarchical run of the current schema")
+        records = {}
+        for line in (path / "charts.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            key = row["chart_id"]
+            if key in records or row["slot_mode"] != mode:
+                raise ValueError(f"Duplicate chart or inconsistent slot mode: {key}")
+            records[key] = row
+        runs[mode] = records
+    if not runs["simple"] or runs["simple"].keys() != runs["hierarchical"].keys():
+        raise ValueError("Both runs must use the same nonempty chart set and --limit")
+    for key in sorted(runs["simple"]):
+        if runs["simple"][key]["sha256"] != runs["hierarchical"][key]["sha256"]:
+            raise ValueError(f"Different source image for {key}")
+        pair = {"chart_id": key, "image": runs["simple"][key]["image"]}
+        for mode in MODES:
+            row = runs[mode][key]
+            pair[mode] = dict(status=row["status"], count=len(row["observations"]),
+                              assertions=[obs["assertion"] for obs in row["observations"]])
+        print(dump(pair))
+    return 0
 
 
 async def run(args, vision):
@@ -95,10 +126,17 @@ async def run(args, vision):
     if not paths:
         raise ValueError("No PNG/JPEG/WebP images found")
     work = args.work
+    mode = slot_mode(getattr(args, "slot_mode", None))
+    manifest = work / "manifest.json"
+    if manifest.exists():
+        existing = json.loads(manifest.read_text(encoding="utf-8"))
+        if existing.get("slot_mode") != mode or existing.get("schema") != VERSION:
+            raise ValueError("Different slot mode or legacy schema. Use a separate --work directory.")
     (work / "cache").mkdir(parents=True, exist_ok=True)
     config = dict(model=args.model, host=args.host, max_tokens=args.max_tokens,
                   image_format=args.image_format, image_encoder="rgb-v1",
-                  schema=VERSION, prompt=digest([SYSTEM, PROMPT]), root=str(root))
+                  slot_mode=mode, schema=VERSION, prompt=digest([SYSTEM, PROMPTS[mode]]),
+                  root=str(root))
     write(work / "manifest.json", dump(config))
     records = []
     for path in paths[:args.limit]:
@@ -117,9 +155,9 @@ async def run(args, vision):
         if record is None:
             try:
                 record = await extract(data, key, vision, retries=args.retries, log=raw,
-                                       image_format=args.image_format)
+                                       image_format=args.image_format, mode=mode)
             except Exception as exc:
-                record = dict(schema_version=VERSION, chart_id=key, status="failed",
+                record = dict(schema_version=VERSION, chart_id=key, slot_mode=mode, status="failed",
                               observations=[], errors=[{"reason": f"{type(exc).__name__}: {exc}"[:500]}])
             record.update(image=str(path), sha256=sha, cache=rel)
             write(cache, dump(dict(record=record, raw=raw)))
@@ -156,12 +194,14 @@ def main():
         load_dotenv(".env", override=False)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["extract", "validate", "replay"])
+    parser.add_argument("stage", choices=["extract", "validate", "replay", "compare"])
     parser.add_argument("--data", type=Path, help="one chart or a directory of charts")
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
     parser.add_argument("--model", default=os.getenv("VISION_MODEL"))
     parser.add_argument("--host", default=os.getenv("LLM_BINDING_HOST"))
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--slot-mode", choices=MODES, help="Override CHART_SLOT_MODE for extract")
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--image-format", choices=["auto", "png", "jpeg"], default="auto",
                         help="Wire format. Auto converts WebP to PNG and keeps JPEG.")
@@ -169,6 +209,10 @@ def main():
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--retry-partial", action="store_true")
     args = parser.parse_args()
+    if args.stage == "compare":
+        if not args.other_work:
+            parser.error("compare requires --other-work")
+        return compare(args.work, args.other_work)
     if args.stage != "extract":
         return offline(args.work, args.stage == "replay")
     if not args.data or not args.host or not args.model:

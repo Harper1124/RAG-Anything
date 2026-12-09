@@ -4,6 +4,7 @@ import base64
 import importlib.util
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,10 +13,10 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from raganything_chart import FIELDS, extract, image_payload, normalize, parse_response
-from reproduce.chart_pipeline import offline, online, run
+from raganything_chart import FIELDS, extract, image_payload, normalize_nested, parse_response, slot_mode
+from reproduce.chart_pipeline import compare, offline, online, run
 
-ROW = dict(
+NESTED = dict(
     source={"mark": "Total / Economy"},
     visual={"chart_type": "bar", "color": "blue"},
     subject={"name": "U.S. adults", "type": "population"},
@@ -26,7 +27,20 @@ ROW = dict(
 
 
 def point(number, unit="%"):
-    return dict(ROW, value=dict(ROW["value"], number=number, unit=unit))
+    return dict(NESTED, value=dict(NESTED["value"], number=number, unit=unit))
+
+
+ROW = dict(visual="blue bar", subject="U.S. adults", metric="Economy is a top priority",
+           qualifiers="All US adults, 2022", value="52%")
+HIER = {
+    "chart": {"type": "bar", "unit": "%", "metric": "Economy",
+              "qualifiers": {"population": "All US adults", "geography": "US", "time": "2022"}},
+    "series": [{"id": "S1", "label": "Top priority", "color": "blue",
+                "qualifiers": {"time": "2023"}}],
+    "observations": [{"subject": "U.S. adults", "series": "S1", "value": "52.00"}],
+}
+
+
 def fixture(fmt):
     buf = io.BytesIO()
     Image.new("RGBA", (32, 24), (0, 0, 0, 0)).save(buf, format=fmt)
@@ -41,6 +55,11 @@ def response(*rows):
 
 
 class ChartTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, CHART_SLOT_MODE="simple")
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_webp_transcode(self):
         for mode, expected in [("auto", "png"), ("jpeg", "jpeg")]:
             prefix, payload = image_payload(fixture("WEBP"), mode).split(",")
@@ -57,55 +76,99 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         vision.assert_not_awaited()
 
     def test_slots(self):
-        self.assertEqual(normalize(normalize(ROW)), normalize(ROW))
+        self.assertEqual(normalize_nested(normalize_nested(NESTED)), normalize_nested(NESTED))
         for value, expected in [(0, 0), ("−1.25", -1.25), ("1,234", 1234), ("52％", 52)]:
-            self.assertEqual(normalize(point(value))["value"]["number"], expected)
+            self.assertEqual(normalize_nested(point(value))["value"]["number"], expected)
         for value in [None, True, "10-20", "≈5", "NaN", float("inf")]:
             with self.assertRaises(ValueError):
-                normalize(point(value))
+                normalize_nested(point(value))
         with self.assertRaises(ValueError):
-            normalize(point("10%", "USD"))
+            normalize_nested(point("10%", "USD"))
 
-    def test_no_time_keeps_other_qualifiers(self):
-        row = dict(point("52.00"), qualifiers={"filters": ["age 18+"]},
-                   source={"mark": "Total", "doc_id": "invented"})
-        raw = json.dumps({"shared": {"qualifiers": {
-            "geography": "US", "denominator": "All respondents"
-        }}, "observations": [row]})
-        result = parse_response(raw, "A", doc_id="report", page_idx=0)
-        self.assertEqual(result["status"], "ok")
+    def test_simple_slots(self):
+        row = dict(ROW, qualifiers="Canadian respondents aged 18-29",
+                   source={"doc_id": "invented"})
+        result = parse_response(response(row), "A", doc_id="report", page_idx=0)
         obs = result["observations"][0]
         self.assertEqual(obs["slots"]["source"], dict(
-            doc_id="report", chart_id="A", page_idx=0, mark="Total"))
-        self.assertEqual(obs["slots"]["value"]["precision"], 2)
-        self.assertEqual(obs["slots"]["qualifiers"], dict(
-            time=None, time_status="not_specified", geography="US",
-            denominator="All respondents", filters=["age 18+"]))
-        self.assertNotIn("time:", obs["assertion"])
-        for term in ["US", "All respondents", "age 18+"]:
-            self.assertIn(term, obs["assertion"])
+            doc_id="report", chart_id="A", page_idx=0))
+        self.assertEqual(set(obs["slots"]), set(FIELDS))
+        for k in ROW:
+            self.assertEqual(obs["slots"][k], row[k])
+            self.assertIn(row[k], obs["assertion"])
+        for bad in [dict(ROW, visual={}), dict(ROW, value="10-20"), NESTED]:
+            self.assertEqual(parse_response(response(bad), "A")["status"], "failed")
+        for value in ["0", "52.00%", "$1,234.20", "−2.5 million"]:
+            item = parse_response(response(dict(ROW, value=value)), "A")["observations"][0]
+            self.assertEqual(item["slots"]["value"], value)
 
-    def test_local_scope_and_date_override(self):
-        for status in ("not_applicable", "unreadable"):
-            local = dict(ROW, qualifiers=dict(time=None, time_status=status, filters=[]))
-            slots = normalize(local, shared={"qualifiers": ROW["qualifiers"]})
-            self.assertIsNone(slots["qualifiers"]["time"])
-            self.assertEqual(slots["qualifiers"]["time_status"], status)
-        a = dict(ROW, qualifiers={"geography": "A"})
-        b = dict(ROW, qualifiers={"geography": "B"})
-        self.assertEqual(len(parse_response(response(a, b), "C")["observations"]), 2)
+    def test_hierarchy_inheritance(self):
+        base = HIER["observations"][0]
+        points = [base, dict(base, subject="18+", qualifiers={
+            "time": None, "filters": ["age 18+"], "denominator": "Adults 18+"}),
+            dict(base, series="unknown")]
+        raw = json.dumps(dict(HIER, observations=points))
+        result = parse_response(raw, "A", mode="hierarchical")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["extraction"]["series"], HIER["series"])
+        a, b = result["observations"]
+        self.assertEqual(a["slots"]["qualifiers"]["time"], "2023")
+        self.assertEqual(a["slots"]["value"]["precision"], 2)
+        for term in ("Economy", "Top priority", "blue", "2023", "52.00%"):
+            self.assertIn(term, a["assertion"])
+        self.assertIsNone(b["slots"]["qualifiers"]["time"])
+        self.assertNotIn("time:", b["assertion"])
+        for term in ("US", "Adults 18+", "age 18+"):
+            self.assertIn(term, b["assertion"])
+        with self.assertRaises(ValueError):
+            parse_response(json.dumps(dict(HIER, series=HIER["series"] * 2)),
+                           "A", mode="hierarchical")
+
+    async def test_mode_isolation(self):
+        args = self.setup_paths()
+        os.environ["CHART_SLOT_MODE"] = "hierarchical"
+        vision = AsyncMock(return_value=json.dumps(HIER))
+        self.assertEqual(await run(args, vision), 0)
+        self.assertIn("series", vision.await_args.args[0])
+        os.environ["CHART_SLOT_MODE"] = "simple"
+        self.assertEqual(offline(args.work, True), 0)
+        self.assertEqual(offline(args.work, False), 0)
+        with self.assertRaisesRegex(ValueError, "separate"):
+            await run(args, vision)
+        args.slot_mode = "hierarchical"
+        self.assertEqual(await run(args, vision), 0)
+        self.assertEqual(vision.await_count, 1)
+        with self.assertRaises(ValueError):
+            slot_mode("typo")
+
+    async def test_compare_same_images(self):
+        args = self.setup_paths()
+        first = args.work
+        await run(args, AsyncMock(return_value=response(ROW)))
+        args.work = first.parent / "hierarchical"
+        args.slot_mode = "hierarchical"
+        await run(args, AsyncMock(return_value=json.dumps(HIER)))
+        with patch("sys.stdout", new_callable=io.StringIO) as stream:
+            compare(first, args.work)
+            pair = json.loads(stream.getvalue())
+        self.assertEqual(pair["simple"]["count"], 1)
+        self.assertIn("52.00%", pair["hierarchical"]["assertions"][0])
+        (args.data / "a.png").write_bytes(fixture("WEBP"))
+        await run(args, AsyncMock(return_value=json.dumps(HIER)))
+        with self.assertRaisesRegex(ValueError, "Different source"):
+            compare(first, args.work)
 
     def test_identity_conflicts_and_missing_data(self):
         good = parse_response(json.dumps(ROW), "A")["observations"][0]
-        other = dict(point(0), qualifiers={"time": 2024})
-        result = parse_response(response(ROW, ROW, other, {}, point(None)), "A")
+        other = dict(ROW, value="0%", qualifiers="2024")
+        result = parse_response(response(ROW, ROW, other, {}, dict(ROW, value=None)), "A")
         self.assertEqual(result["status"], "partial")
         self.assertEqual(len(result["observations"]), 2)
         self.assertEqual(result["observations"][0], good)
         self.assertIn("52%", good["assertion"])
         self.assertNotEqual(parse_response(response(ROW), "B")["observations"][0]["obs_id"],
                             good["obs_id"])
-        self.assertEqual(parse_response(response(ROW, point(72)), "A")["status"],
+        self.assertEqual(parse_response(response(ROW, dict(ROW, value="72%")), "A")["status"],
                          "failed")
         self.assertEqual(parse_response(response(), "A")["status"], "failed")
 
@@ -187,4 +250,4 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         text, info = await processor.generate_description_only(item, item_info={"doc_id": "A"})
         self.assertIn("52%", text)
         self.assertEqual(info["chart_status"], "ok")
-        self.assertEqual(len(list((args.work / "chart_records").glob("*.json"))), 1)
+        self.assertEqual(len(list((args.work / "chart_records" / "simple").glob("*.json"))), 1)

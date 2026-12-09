@@ -282,6 +282,9 @@ async def run(args):
         settings = {k: os.environ[k] for k in ("LLM_MODEL", "VISION_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM")}
         settings.update({k: os.getenv(k) for k in ("LLM_BINDING_HOST", "EMBEDDING_BINDING_HOST")})
         settings["EMBEDDING_BINDING_HOST"] = settings["EMBEDDING_BINDING_HOST"] or settings["LLM_BINDING_HOST"]
+        if os.getenv("ENABLE_CHART_PROCESSING", "").lower() == "true":
+            from raganything_chart import VERSION, slot_mode
+            settings.update(chart_slot_mode=slot_mode(), chart_schema=VERSION)
         bind(db, "index", [settings, digest.hexdigest()])
         index = args.work / "index"
         if args.stage == "query" and not index.is_dir():

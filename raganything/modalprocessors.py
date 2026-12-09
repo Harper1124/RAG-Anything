@@ -1083,8 +1083,9 @@ class ChartModalProcessor(ImageModalProcessor):
     """Keep the image chunk format while extracting source-specific assertions."""
 
     async def parse_chart(self, item, item_info=None):
-        from raganything_chart import digest, extract
+        from raganything_chart import digest, extract, slot_mode
 
+        mode = slot_mode()
         info = item_info or {}
         path = Path(item["img_path"])
         chart_id = item.get("chart_id") or digest(
@@ -1099,13 +1100,13 @@ class ChartModalProcessor(ImageModalProcessor):
         try:
             record = await extract(
                 path.read_bytes(), chart_id, self.modal_caption_func, context=context,
-                doc_id=info.get("doc_id"), page_idx=info.get("page_idx"),
+                doc_id=info.get("doc_id"), page_idx=info.get("page_idx"), mode=mode,
             )
         except (ValueError, OSError) as exc:
             from raganything_chart import VERSION
 
             record = dict(
-                chart_id=chart_id, schema_version=VERSION, status="failed",
+                chart_id=chart_id, schema_version=VERSION, status="failed", slot_mode=mode,
                 observations=[], errors=[{"reason": str(exc)}],
             )
         record.update(image=str(path), doc_id=info.get("doc_id"), page=info.get("page_idx"))
@@ -1121,7 +1122,7 @@ class ChartModalProcessor(ImageModalProcessor):
         try:
             item = json.loads(modal_content) if isinstance(modal_content, str) else modal_content
             record = await self.parse_chart(item, item_info)
-            target = Path(self.lightrag.working_dir) / "chart_records"
+            target = Path(self.lightrag.working_dir) / "chart_records" / record["slot_mode"]
             target.mkdir(parents=True, exist_ok=True)
             output = target / (digest(record["chart_id"]) + ".json")
             with tempfile.NamedTemporaryFile(

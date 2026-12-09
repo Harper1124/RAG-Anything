@@ -432,7 +432,7 @@ async def insert_text_content_with_multimodal_content(
     logger.info("Text content insertion complete")
 
 
-def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str):
+def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str, item=None):
     """
     Get appropriate processor based on content type
 
@@ -445,6 +445,8 @@ def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str):
     """
     # 直接映射到专用处理器；未知类型统一走 generic 兜底。
     if content_type == "image":
+        if item and item.get("is_chart") is True and "chart" in modal_processors:
+            return modal_processors["chart"]
         return modal_processors.get("image")
     elif content_type == "table":
         return modal_processors.get("table")

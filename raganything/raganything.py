@@ -41,6 +41,7 @@ from raganything.callbacks import CallbackManager
 
 # 导入专用多模态处理器。
 from raganything.modalprocessors import (
+    ChartModalProcessor,
     ImageModalProcessor,
     TableModalProcessor,
     EquationModalProcessor,
@@ -219,6 +220,15 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             self.modal_processors["image"] = ImageModalProcessor(
                 lightrag=self.lightrag,
                 modal_caption_func=self.vision_model_func or self.llm_model_func,
+                context_extractor=self.context_extractor,
+            )
+
+        if self.config.enable_image_processing and self.config.enable_chart_processing:
+            if not self.vision_model_func:
+                raise ValueError("Chart processing requires vision_model_func")
+            self.modal_processors["chart"] = ChartModalProcessor(
+                lightrag=self.lightrag,
+                modal_caption_func=self.vision_model_func,
                 context_extractor=self.context_extractor,
             )
 

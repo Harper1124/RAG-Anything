@@ -36,6 +36,8 @@ def read_corpus(root):
                     if len(images[name]) != 1:
                         raise ValueError(f"Expected one extracted image for {key}: {name}")
                     block = {"type": "image", "img_path": str(images[name][0])}
+                    if os.getenv("ENABLE_CHART_PROCESSING", "").lower() == "true":
+                        block.update(is_chart=True, chart_id=key)
                 else:
                     if not row["text"].strip():
                         raise ValueError(f"Empty paragraph: {key}")

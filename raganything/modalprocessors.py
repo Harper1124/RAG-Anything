@@ -1079,6 +1079,77 @@ class ImageModalProcessor(BaseModalProcessor):
             return cleaned, fallback_entity
 
 
+class ChartModalProcessor(ImageModalProcessor):
+    """Keep the image chunk format while extracting source-specific assertions."""
+
+    async def parse_chart(self, item, item_info=None):
+        from raganything_chart import digest, extract
+
+        info = item_info or {}
+        path = Path(item["img_path"])
+        chart_id = item.get("chart_id") or digest(
+            [info.get("doc_id") or str(path), info.get("page_idx"), info.get("index")]
+        )
+        context = {
+            key: item[key]
+            for key in ("image_caption", "img_caption", "image_footnote",
+                        "img_footnote", "_section_path", "_neighbor_text")
+            if item.get(key)
+        }
+        try:
+            record = await extract(
+                path.read_bytes(), chart_id, self.modal_caption_func, context=context
+            )
+        except (ValueError, OSError) as exc:
+            from raganything_chart import VERSION
+
+            record = dict(
+                chart_id=chart_id, schema_version=VERSION, status="failed",
+                observations=[], errors=[{"reason": str(exc)}],
+            )
+        record.update(image=str(path), doc_id=info.get("doc_id"), page=info.get("page_idx"))
+        return record
+
+    async def generate_description_only(
+        self, modal_content, content_type="image", item_info=None, entity_name=None
+    ):
+        import os
+        import tempfile
+        from raganything_chart import digest
+
+        try:
+            item = json.loads(modal_content) if isinstance(modal_content, str) else modal_content
+            record = await self.parse_chart(item, item_info)
+            target = Path(self.lightrag.working_dir) / "chart_records"
+            target.mkdir(parents=True, exist_ok=True)
+            output = target / (digest(record["chart_id"]) + ".json")
+            with tempfile.NamedTemporaryFile(
+                dir=target, encoding="utf-8", mode="w", delete=False
+            ) as fp:
+                json.dump(record, fp, ensure_ascii=False)
+            os.replace(fp.name, output)
+            if not record["observations"]:
+                raise ValueError(record["errors"])
+            name = entity_name or f"Chart:{record['chart_id']}"
+            description = "\n".join(
+                [name] + [row["assertion"] for row in record["observations"]]
+            )
+            return description, {
+                "entity_name": name,
+                "entity_type": "chart",
+                "summary": description,
+                "chart_id": record["chart_id"],
+                "chart_status": record["status"],
+            }
+        except Exception as exc:
+            logger.warning(f"Chart extraction failed, using image description: {exc}")
+            description, entity = await super().generate_description_only(
+                modal_content, content_type, item_info, entity_name
+            )
+            entity["chart_status"] = "fallback"
+            return description, entity
+
+
 class TableModalProcessor(BaseModalProcessor):
     """Processor specialized for table content"""
 

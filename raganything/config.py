@@ -114,6 +114,11 @@ class RAGAnythingConfig:
     use_full_path: bool = field(default=get_env_value("USE_FULL_PATH", False, bool))
     """Whether to use full file path (True) or just basename (False) for file references in LightRAG."""
 
+    enable_chart_processing: bool = field(
+        default_factory=lambda: get_env_value("ENABLE_CHART_PROCESSING", False, bool)
+    )
+    """Use chart extraction for explicitly marked image items."""
+
     def __post_init__(self):
         """Post-initialization setup for backward compatibility"""
         # 兼容旧版环境变量名，保持向后兼容。

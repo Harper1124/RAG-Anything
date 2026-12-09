@@ -1,0 +1,126 @@
+"""No dataset or remote service required."""
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from raganything_chart import FIELDS, extract, normalize, parse_response
+from reproduce.chart_pipeline import offline, online, run
+
+ROW = dict(subject="U.S. adults", metric="Economy is a top priority", time="2022",
+           value=52, unit="%", population="All US adults", visual_mark="blue bar")
+PNG = b"\x89PNG\r\n\x1a\nmock"
+
+
+def response(*rows):
+    return json.dumps({"observations": rows, "incomplete": False})
+
+
+class ChartTests(unittest.IsolatedAsyncioTestCase):
+    def test_slots(self):
+        self.assertEqual(normalize(ROW), ROW)
+        for value, expected in [(0, 0), ("−1.25", -1.25), ("1,234", 1234), ("52％", 52)]:
+            self.assertEqual(normalize(dict(ROW, value=value))["value"], expected)
+        for value in [None, True, "10-20", "≈5", "NaN", float("inf")]:
+            with self.assertRaises(ValueError):
+                normalize(dict(ROW, value=value))
+        with self.assertRaises(ValueError):
+            normalize(dict(ROW, value="10%", unit="USD"))
+
+    def test_identity_conflicts_and_missing_data(self):
+        good = parse_response(json.dumps(ROW), "A")["observations"][0]
+        other = dict(ROW, time=2024, value=0)
+        result = parse_response(response(ROW, ROW, other, {}, dict(ROW, value=None)), "A")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(len(result["observations"]), 2)
+        self.assertEqual(result["observations"][0], good)
+        self.assertIn("52%", good["assertion"])
+        self.assertNotEqual(parse_response(response(ROW), "B")["observations"][0]["obs_id"],
+                            good["obs_id"])
+        self.assertEqual(parse_response(response(ROW, dict(ROW, value=72)), "A")["status"],
+                         "failed")
+        self.assertEqual(parse_response(response(), "A")["status"], "failed")
+
+    async def test_repair(self):
+        vision = AsyncMock(side_effect=["bad", response(ROW)])
+        result = await extract(PNG, "A", vision)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(vision.await_count, 2)
+        vision = AsyncMock(side_effect=[response(ROW, {}), RuntimeError("offline")])
+        self.assertEqual((await extract(PNG, "A", vision))["status"], "partial")
+
+    def setup_paths(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data = root / "input"
+        data.mkdir()
+        (data / "a.png").write_bytes(PNG)
+        return SimpleNamespace(data=data, work=root / "out", limit=None, model="mock",
+                               max_tokens=4096, host="https://mock.invalid/v1",
+                               force=False, retry_partial=False, retries=0)
+
+    async def test_resume_replay_validate(self):
+        args = self.setup_paths()
+        (args.data / "nested").mkdir()
+        (args.data / "nested/a.png").write_bytes(PNG)
+        vision = AsyncMock(side_effect=[response(ROW), "bad", response(ROW)])
+        self.assertEqual(await run(args, vision), 1)
+        self.assertEqual(await run(args, vision), 0)
+        self.assertEqual(vision.await_count, 3)
+        self.assertEqual(offline(args.work, True), 0)
+        self.assertEqual(offline(args.work, False), 0)
+        output = args.work / "observations.jsonl"
+        rows = [json.loads(s) for s in output.read_text(encoding="utf8").splitlines()]
+        self.assertEqual([r["chart_id"] for r in rows], ["a.png", "nested/a.png"])
+        self.assertEqual(set(rows[0]["slots"]), set(FIELDS))
+        charts = args.work / "charts.jsonl"
+        charts.write_text(charts.read_text(encoding="utf8").replace("52%", "91%"),
+                          encoding="utf8")
+        with self.assertRaises(ValueError):
+            offline(args.work, False)
+
+    @unittest.skipUnless(importlib.util.find_spec("openai"), "requires openai SDK")
+    async def test_openai_request(self):
+        import httpx
+        import openai
+
+        args = self.setup_paths()
+
+        def handler(request):
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], args.model)
+            url = body["messages"][1]["content"][1]["image_url"]["url"]
+            self.assertTrue(url.startswith("data:image/png;base64,"))
+            return httpx.Response(200, json={
+                "id": "test", "object": "chat.completion", "created": 1, "model": "mock",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": response(ROW)}}],
+            })
+
+        client = openai.AsyncOpenAI(api_key="mock", base_url=args.host,
+                                    http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        with patch("openai.AsyncOpenAI", return_value=client):
+            self.assertEqual(await online(args), 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("lightrag"), "requires RAG-Anything dependencies")
+    async def test_rag_processor(self):
+        from raganything.modalprocessors import ChartModalProcessor
+        from raganything.utils import get_processor_for_type
+
+        args = self.setup_paths()
+        processor = ChartModalProcessor.__new__(ChartModalProcessor)
+        processor.lightrag = SimpleNamespace(working_dir=args.work)
+        processor.modal_caption_func = AsyncMock(return_value=response(ROW))
+        item = {"type": "image", "img_path": str(args.data / "a.png"), "is_chart": True}
+        registry = {"image": object(), "chart": processor}
+        self.assertIs(get_processor_for_type(registry, "image", item), processor)
+        self.assertIs(get_processor_for_type(registry, "image", {}), registry["image"])
+        text, info = await processor.generate_description_only(item, item_info={"doc_id": "A"})
+        self.assertIn("52%", text)
+        self.assertEqual(info["chart_status"], "ok")
+        self.assertEqual(len(list((args.work / "chart_records").glob("*.json"))), 1)

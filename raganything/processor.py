@@ -761,13 +761,14 @@ class ProcessorMixin:
                 )
 
                 # 根据内容类型选择专用处理器；没有专用处理器时使用 generic 兜底。
-                processor = get_processor_for_type(self.modal_processors, content_type)
+                processor = get_processor_for_type(self.modal_processors, content_type, item)
 
                 if processor:
                     # 参数 item_info 提供页码和原始索引，用于从 content_list 提取邻近上下文。
                     item_info = {
                         "page_idx": item.get("page_idx", 0),
                         "index": item.get("_content_list_index", i),
+                        "doc_id": doc_id or file_path,
                         "type": content_type,
                     }
 
@@ -934,7 +935,7 @@ class ProcessorMixin:
 
                     # 按内容类型选择图片/表格/公式/generic 处理器。
                     processor = get_processor_for_type(
-                        self.modal_processors, content_type
+                        self.modal_processors, content_type, item
                     )
 
                     if not processor:
@@ -946,6 +947,7 @@ class ProcessorMixin:
                     item_info = {
                         "page_idx": item.get("page_idx", 0),
                         "index": item.get("_content_list_index", index),
+                        "doc_id": doc_id or file_path,
                         "type": content_type,
                     }
 

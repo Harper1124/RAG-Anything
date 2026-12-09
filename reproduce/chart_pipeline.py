@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from raganything_chart import (
-    MODES, PROMPTS, SYSTEM, VERSION, digest, extract, parse_response, slot_mode,
+    MODES, PROMPTS, SYSTEM, TABLE_RETRY, VERSION, digest, extract, parse_response, slot_mode,
 )
 
 
@@ -166,6 +166,8 @@ def compare(work, other):
         for mode in MODES:
             row = runs[mode][key]
             pair[mode] = dict(status=row["status"], count=len(row["observations"]),
+                              errors=dict(Counter(e["reason"] for e in row["errors"])),
+                              table_retry="panels" in (row.get("extraction") or {}),
                               assertions=[obs["assertion"] for obs in row["observations"]])
         print(dump(pair))
     return 0
@@ -191,7 +193,8 @@ async def run(args, vision):
     (work / "cache").mkdir(parents=True, exist_ok=True)
     config = dict(model=args.model, host=args.host, max_tokens=args.max_tokens,
                   image_format=args.image_format, image_encoder="rgb-v1",
-                  slot_mode=mode, schema=VERSION, prompt=digest([SYSTEM, PROMPTS[mode]]),
+                  slot_mode=mode, schema=VERSION, prompt=digest([SYSTEM, PROMPTS[mode], TABLE_RETRY]),
+                  retries=args.retries,
                   root=str(root))
     write(work / "manifest.json", dump(config))
     records = []

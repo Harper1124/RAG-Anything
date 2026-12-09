@@ -44,9 +44,16 @@ cat exp/chart_jpeg_probe/errors.jsonl
 
 ```bash
 for mode in simple hierarchical; do
-  python -m reproduce.chart_pipeline extract --data /data/chart-mrag/images --work "exp/chart_${mode}_clean" --slot-mode "$mode" --image-format jpeg --limit 10
+  python -m reproduce.chart_pipeline extract --data data/my_charts --work "exp/chart_${mode}_v3" --slot-mode "$mode" --image-format jpeg --limit 10 --retries 1
 done
+python -m reproduce.chart_pipeline compare --work exp/chart_simple_v3 --other-work exp/chart_hierarchical_v3 > exp/chart_compare_v3.jsonl
 ```
+
+首轮分别按两种槽位生成。出现断言冲突、没有可用断言或响应截断时，下一次请求改为按面板转录表格。类别表按组和分段交叉读取，时间表按系列和日期交叉读取。程序将每个单元格还原为当前模式的六个槽位。列数不符时拒绝整行，空单元格保留缺口并提示复核。不会拼接两次响应。只有模型报告不完整时，仍用原槽位提示复核。
+
+compare 的 errors 汇总所选响应的错误次数，table_retry 表示最终结果采用了表格格式。两组共用表格重试，因此默认结果衡量完整流程。单独比较槽位提示时请另建工作目录并对两组都设置 `--retries 0`。缓存键包含重试次数。
+
+人工复核 chart_00003_03 时，按从左到右的三个柱头逐根检查。左面板每柱有三个教育分段，右面板每柱有两个贫困状态分段，共 15 条。特别检查 Working 对应的 95% 为 Not living in poverty，5% 为 Living in poverty，时期均为 2019–21。测试中的手工转录只验证转换逻辑。
 
 解析器优先读取严格 JSON。失败时仅处理字符串外的行注释、块注释、尾逗号，以及已识别的月份缩写年份闭合引号错误。charts.jsonl 的 json_repairs 记录修复类型，cache 保留未改写的原始响应。回放在原工作目录内重写导出文件，保留实验基线时请先复制工作目录。
 

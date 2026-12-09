@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from raganything_chart import FIELDS, extract, image_payload, normalize_nested, parse_response, slot_mode
-from raganything_chart import PROMPTS, SYSTEM
+from raganything_chart import PROMPTS, SYSTEM, TABLE_RETRY
 from raganything_chart.response_json import decode
 from reproduce.chart_pipeline import compare, diagnose, offline, online, run
 
@@ -135,7 +135,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("age 18+", record["observations"][0]["assertion"])
 
     def test_prompts_have_no_example_facts(self):
-        for prompt in PROMPTS.values():
+        for prompt in (*PROMPTS.values(), TABLE_RETRY):
             for token in ("Canada", "transport", "18-29", "52%", "blue bar", "S1"):
                 self.assertNotIn(token, SYSTEM + prompt)
 
@@ -250,6 +250,8 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             compare(first, args.work)
             pair = json.loads(stream.getvalue())
         self.assertEqual(pair["simple"]["count"], 1)
+        self.assertEqual(pair["simple"]["errors"], {})
+        self.assertFalse(pair["simple"]["table_retry"])
         self.assertIn("52.00%", pair["hierarchical"]["assertions"][0])
         (args.data / "a.png").write_bytes(fixture("WEBP"))
         await run(args, AsyncMock(return_value=json.dumps(HIER)))
@@ -269,6 +271,54 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse_response(response(ROW, dict(ROW, value="72%")), "A")["status"],
                          "failed")
         self.assertEqual(parse_response(response(), "A")["status"], "failed")
+
+    async def test_stacked_panels_retry(self):
+        # Manually transcribed response fixture for chart_00003_03.
+        subjects = ["Stay-at-home / To care for home/family",
+                    "Stay-at-home / For other reason", "Working"]
+
+        def panel(topic, labels, values):
+            return dict(metric=topic, columns=labels, axis="category", unit="%",
+                        time="2019-21", population="Fathers",
+                        rows=[dict(subject=s, values=v) for s, v in zip(subjects, values)])
+
+        tables = [
+            panel("Education", ["Bachelor’s +", "Some college", "HS or less"],
+                  [[27, 24, 49], [21, 26, 53], [42, 24, 34]]),
+            panel("Poverty", ["Not living in poverty", "Living in poverty"],
+                  [[60, 40], [59, 41], [95, 5]]),
+        ]
+        for mode in ("simple", "hierarchical"):
+            bad = (response(ROW, dict(ROW, value="72%")) if mode == "simple" else
+                   json.dumps(dict(HIER, observations=HIER["observations"] +
+                                   [dict(HIER["observations"][0], value="72")])))
+            raw = json.dumps(dict(panels=tables, incomplete=False))
+            vision = AsyncMock(side_effect=[bad, raw])
+            record = await extract(PNG, "A", vision, mode=mode)
+            self.assertIn(TABLE_RETRY, vision.await_args.args[0])
+            self.assertEqual(record, parse_response(raw, "A", mode=mode))
+            self.assertEqual(record["status"], "ok")
+            rows = record["observations"]
+            self.assertEqual(len(rows), 15)
+            self.assertTrue(all("2019-21" in r["assertion"] for r in rows))
+            self.assertIn("Working | Poverty / Not living in poverty = 95%", rows[-2]["assertion"])
+            self.assertIn("Working | Poverty / Living in poverty = 5%", rows[-1]["assertion"])
+
+    async def test_truncation_retry_preserves_date_and_gaps(self):
+        panel = dict(axis="time", metric="Rate", unit="%", columns=[2020, 2021],
+                     rows=[dict(subject="A", values=[None, "7.00"]),
+                           dict(subject="B", values=[6])])
+        raw = json.dumps(dict(panels=[panel]))
+        for mode in ("simple", "hierarchical"):
+            vision = AsyncMock(side_effect=["{[truncated: increase --max-tokens]", raw])
+            result = await extract(PNG, "A", vision, mode=mode)
+            self.assertIn(TABLE_RETRY, vision.await_args.args[0])
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(len(result["observations"]), 1)
+            assertion = result["observations"][0]["assertion"]
+            self.assertIn("2021", assertion)
+            self.assertIn("7.00%", assertion)
+            self.assertEqual(len(result["errors"]), 2)
 
     async def test_repair(self):
         vision = AsyncMock(side_effect=["bad", response(ROW)])

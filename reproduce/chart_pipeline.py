@@ -23,6 +23,44 @@ def dump(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False)
 
 
+def report(record):
+    reasons = Counter(error["reason"] for error in record["errors"])
+    detail = " | ".join(f"{reason[:220]} (x{count})" for reason, count in reasons.most_common(2))
+    print(record["chart_id"], record["status"], len(record["observations"]), detail, flush=True)
+
+
+def diagnose(work, limit):
+    """Inspect cached requests even if the extraction batch was interrupted."""
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    found = 0
+    for path in sorted((work / "cache").glob("*.json")):
+        cache = json.loads(path.read_text(encoding="utf-8"))
+        record = cache["record"]
+        key = record["chart_id"]
+        if path.stem != digest([manifest, key, record["sha256"]]):
+            continue
+        if record["status"] == "ok":
+            continue
+        report(record)
+        print("Cached responses:", len(cache["raw"]))
+        for attempt, raw in enumerate(cache["raw"], 1):
+            try:
+                rebuilt = parse_response(raw, key, mode=manifest["slot_mode"])
+            except ValueError as exc:
+                print(f"Attempt {attempt}: {exc}")
+            else:
+                print(f"Attempt {attempt} reparsed:", end=" ")
+                report(rebuilt)
+            if isinstance(raw, str):
+                print("Preview:", repr(raw[:600]), "...", repr(raw[-120:]) if len(raw) > 600 else "")
+        found += 1
+        if limit and found >= limit:
+            break
+    if not found:
+        print("No failed or partial charts found for this manifest.")
+    return 0
+
+
 def export(work, records):
     def lines(name, items):
         write(work / name, "".join(dump(item) + "\n" for item in items))
@@ -161,7 +199,7 @@ async def run(args, vision):
                               observations=[], errors=[{"reason": f"{type(exc).__name__}: {exc}"[:500]}])
             record.update(image=str(path), sha256=sha, cache=rel)
             write(cache, dump(dict(record=record, raw=raw)))
-        print(key, record["status"], len(record["observations"]), flush=True)
+        report(record)
         records.append(record)
     return export(work, records)
 
@@ -194,7 +232,7 @@ def main():
         load_dotenv(".env", override=False)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["extract", "validate", "replay", "compare"])
+    parser.add_argument("stage", choices=["extract", "validate", "replay", "compare", "diagnose"])
     parser.add_argument("--data", type=Path, help="one chart or a directory of charts")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
@@ -209,6 +247,8 @@ def main():
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--retry-partial", action="store_true")
     args = parser.parse_args()
+    if args.stage == "diagnose":
+        return diagnose(args.work, args.limit)
     if args.stage == "compare":
         if not args.other_work:
             parser.error("compare requires --other-work")

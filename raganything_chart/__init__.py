@@ -224,6 +224,11 @@ def normalize_simple(row, source):
     return slots
 
 
+def _series_id(value):
+    # Some models return numeric IDs on one side and strings on the other.
+    return str(value) if type(value) is int else _text(value)
+
+
 def series_index(payload):
     if not isinstance(payload.get("chart"), dict) or not isinstance(payload.get("series"), list):
         raise ValueError("hierarchical mode requires chart and series")
@@ -231,7 +236,7 @@ def series_index(payload):
     for item in payload["series"]:
         if not isinstance(item, dict):
             raise ValueError("invalid series")
-        key = _text(item.get("id"))
+        key = _series_id(item.get("id"))
         if not key or key in index or not _text(item.get("label")):
             raise ValueError("missing or duplicate series id or missing label")
         index[key] = item
@@ -241,7 +246,7 @@ def series_index(payload):
 def expand(chart, series, row, source):
     if not isinstance(row, dict):
         raise ValueError("expected an observation object")
-    key = _text(row.get("series"))
+    key = _series_id(row.get("series", row.get("series_id")))
     if key not in series:
         raise ValueError(f"unknown series id: {key}")
     group = series[key]
@@ -257,6 +262,8 @@ def expand(chart, series, row, source):
         else:
             raise ValueError("hierarchical qualifiers must be an object")
         unit = level.get("unit", unit)
+    if isinstance(qualifiers.get("filters"), str):
+        qualifiers["filters"] = [qualifiers["filters"]]
     subject = _text(row.get("subject"))
     mark = _text(row.get("mark")) or " / ".join(filter(None, (subject, label)))
     fields = {
@@ -291,6 +298,8 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
     mode = slot_mode(mode)
     if not isinstance(raw, str):
         raise ValueError("empty or non-text response")
+    if raw.endswith("[truncated: increase --max-tokens]"):
+        raise ValueError("Model output truncated: increase --max-tokens or check context limit")
     raw = re.sub(r"^<think>.*?</think>", "", raw.strip(), flags=re.S).strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S | re.I)
     payload = json.loads(fence[1] if fence else raw)

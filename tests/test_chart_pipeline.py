@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from raganything_chart import FIELDS, extract, image_payload, normalize_nested, parse_response, slot_mode
-from reproduce.chart_pipeline import compare, offline, online, run
+from reproduce.chart_pipeline import compare, diagnose, offline, online, run
 
 NESTED = dict(
     source={"mark": "Total / Economy"},
@@ -123,6 +123,25 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             parse_response(json.dumps(dict(HIER, series=HIER["series"] * 2)),
                            "A", mode="hierarchical")
+
+    def test_series_id_variants(self):
+        payload = dict(HIER, series=[{"id": 0, "label": "Positive"}],
+                       observations=[{"subject": "Adults", "value": "52", "series_id": "0",
+                                      "qualifiers": {"filters": "age 18+"}}])
+        record = parse_response(json.dumps(payload), "A", mode="hierarchical")
+        self.assertEqual(record["status"], "ok")
+        self.assertIn("age 18+", record["observations"][0]["assertion"])
+
+    async def test_diagnose_without_export(self):
+        args = self.setup_paths()
+        args.slot_mode = "hierarchical"
+        raw = '{"chart":{}\n[truncated: increase --max-tokens]'
+        self.assertEqual(await run(args, AsyncMock(return_value=raw)), 1)
+        (args.work / "charts.jsonl").unlink()
+        with patch("sys.stdout", new_callable=io.StringIO) as stream:
+            self.assertEqual(diagnose(args.work, 1), 0)
+        self.assertIn("Model output truncated", stream.getvalue())
+        self.assertIn("Cached responses: 1", stream.getvalue())
 
     async def test_mode_isolation(self):
         args = self.setup_paths()

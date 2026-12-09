@@ -60,13 +60,26 @@ python -m reproduce.chart_pipeline extract --data data/my_charts --work exp/char
 | errors.jsonl | 无法解析、冲突、不可读或不完整的条目及原因 |
 | summary.json | 本轮图数、断言数及出现过的状态计数 |
 
-六组槽位中数值组包含 value 和 unit，保留七个 JSON 键。示例输出中的 ID 为简写。
+## 六类槽位（schema_version 2）
+
+新版需要重新读图。请用新的 --work 目录，旧版七字段缓存缺少独立限定条件，不能通过 replay 补全。以下为不含时间限定的合成观测示例，仅展示 slots。
 
 ```json
-{"chart_id":"a.png","image":"/data/a.png","obs_id":"…","slots":{"subject":"U.S. adults","metric":"Economy is a top priority","time":"2022","value":52,"unit":"%","population":"All US adults","visual_mark":"blue bar"},"assertion":"2022 | U.S. adults | Economy is a top priority = 52% | Population: All US adults | Mark: blue bar"}
+{
+  "source": {"doc_id":null,"chart_id":"a.png","page_idx":null,"mark":"18–29 / Favorable"},
+  "visual": {"chart_type":"bar","color":"blue","legend":"Favorable","x_axis":"%","y_axis":"Age"},
+  "subject": {"name":"Adults aged 18–29","type":"population"},
+  "metric": {"target":"Public transit","statistic":"share","direction":"Favorable"},
+  "qualifiers": {"time":null,"time_status":"not_specified","geography":"Canada","denominator":"Canadian respondents aged 18–29","filters":["age 18–29"]},
+  "value": {"number":52,"unit":"%","precision":0,"read_method":"printed"}
+}
 ```
 
-subject 是被测对象或子群，population 是统计总体或分母。缺失的时间、单位、人群等允许 null。至少需要一个主体或总体、指标、视觉定位和有限数值。无法读取的行进入错误记录。相同图元同值去重，冲突值均隔离。百分数保留数值 52 和单位 %。visual_mark 应包含系列、类别或面板等可区分信息。obs_id 由图 ID 及除 value 外的槽位生成，修改读数不改变 ID，模型改写描述会改变 ID。
+- source 的文档 ID、图表 ID 和页索引由调用方提供，独立图片没有文档或页码时留空。mark 描述行和系列等图元位置。
+- visual 保留图内视觉编码。subject 表示被测对象或子群，metric 分离测量目标、统计量和回答方向。
+- qualifiers 的子字段互相独立。time_status 可取 specified（有明确统计期）、not_specified（图中未注明）、not_applicable（时间不适用）、unreadable（有日期但看不清）。后三种均写 time=null，不进入断言文本。不因缺时间丢弃有效观测。两个空时间不能证明同期，也不能用于跨年计算。
+- filters 为字符串数组，[] 表示无额外筛选，null 表示未知。模型可在 shared 中提供图级 visual、metric 和 qualifiers，行内字段优先，显式 null 清除继承值。不同子群须分别确定分母。导出时每条观测展开六组槽位。
+- value 的 precision 是图中印刷数值的小数位数，未知时为 null。首版只接受 printed，百分数按 52 和 % 表示。相同定位及口径的冲突读数隔离。obs_id 取决于来源、语义、视觉、限定和单位，修订读数不改变 ID。
 
 ok 表示结构校验通过，partial 表示保留可用行且仍需复核，failed 表示无可用断言。任一 failed 导致非零退出码，处理其他图后仍汇总导出。validate 检查 charts.jsonl 的字段、观测 ID、断言文本和状态一致性，不判断数值是否符合原图。人工核对时重点看漏行、标签错绑、分母和单位。原始响应及图片路径可能包含私有信息，按数据权限保管。
 

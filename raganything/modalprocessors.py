@@ -1098,7 +1098,8 @@ class ChartModalProcessor(ImageModalProcessor):
         }
         try:
             record = await extract(
-                path.read_bytes(), chart_id, self.modal_caption_func, context=context
+                path.read_bytes(), chart_id, self.modal_caption_func, context=context,
+                doc_id=info.get("doc_id"), page_idx=info.get("page_idx"),
             )
         except (ValueError, OSError) as exc:
             from raganything_chart import VERSION

@@ -50,6 +50,8 @@ def offline(work, replay):
     for line in (work / "charts.jsonl").read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
         key = record["chart_id"]
+        if record.get("schema_version") != VERSION:
+            raise ValueError("Incompatible chart schema. Run extract with a new --work directory.")
         if replay:
             cache = json.loads((work / record["cache"]).read_text(encoding="utf-8"))
             choices = []
@@ -65,7 +67,8 @@ def offline(work, replay):
         for obs in record["observations"]:
             slots = normalize(obs["slots"])
             oid = observation_id(key, slots)
-            if (obs["obs_id"] != oid or oid in seen or slots != obs["slots"]
+            if (slots["source"]["chart_id"] != key or obs["obs_id"] != oid
+                    or oid in seen or slots != obs["slots"]
                     or assertion(slots) != obs["assertion"]):
                 raise ValueError(f"Invalid assertion in {key}")
             seen.add(oid)

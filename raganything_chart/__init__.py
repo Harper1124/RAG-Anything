@@ -16,14 +16,28 @@ Return only a JSON object, without markdown or reasoning."""
 PROMPT = """Read the title, axes, units, labels, legend, source and footnotes first.
 Output {"observations":[...],"incomplete":false}. Each observation has exactly
 these keys: subject, metric, time, value, unit, population, visual_mark.
-One row per displayed data point. Cover all panels, series and categories.
-subject: the measured entity or subgroup. metric: complete measured proposition,
-including response direction. time: observation period as text, not publication date.
+Before listing points, read the small Source and Note lines at the bottom.
+Identify the survey universe, fieldwork dates, panel headings and legend.
+Apply shared facts to every applicable row unless a local label overrides them.
+One observation per printed data point. Cover all panels, series and categories.
+subject: name the measured entity or subgroup with its parent group and scope.
+Resolve "Total" or "All" to the full named group. Keep the literal row label
+in visual_mark. Qualify ambiguous subgroup labels using section headings.
+metric: measured proposition including target and exact response category.
+Use consistent wording for the same metric across groups. Distinguish printed
+aggregate columns from each labeled stacked segment, including intensity
+modifiers such as "very" and "somewhat". Report both when printed.
+time: use the measurement period or full survey fieldwork date range as text.
+Do not use a publication date or infer a year from unrelated labels.
 value: printed numeric value as a JSON number, without scaling (52% -> 52).
 unit: exact unit including multiplier or %, never convert percentages to fractions.
-population: denominator / reference group, distinct from the subject.
-visual_mark: identify panel, series, category, color and mark as applicable,
-so the reader can find that point. Preserve original language and labels.
+population: actual denominator for this value. For within-group percentages,
+combine the survey universe with the row's subgroup restrictions. The subject
+and population may coincide. Do not assign the whole sample as denominator
+of a within-subgroup percentage.
+visual_mark: give the row label AND the column heading or legend category,
+including the panel or section if present. Preserve original language and labels.
+Before returning null for time or population, recheck the source and footnotes.
 Only the value may be numeric. Use null for unknowns. Do not estimate unlabelled
 values, interpolate, compute totals or invent missing facts. Include unreadable
 points with null value. Set incomplete=true if rows are omitted or uncertain.

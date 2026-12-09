@@ -1,6 +1,8 @@
 """No dataset or remote service required."""
 
+import base64
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
@@ -8,12 +10,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from raganything_chart import FIELDS, extract, normalize, parse_response
+from PIL import Image
+
+from raganything_chart import FIELDS, extract, image_payload, normalize, parse_response
 from reproduce.chart_pipeline import offline, online, run
 
 ROW = dict(subject="U.S. adults", metric="Economy is a top priority", time="2022",
            value=52, unit="%", population="All US adults", visual_mark="blue bar")
-PNG = b"\x89PNG\r\n\x1a\nmock"
+def fixture(fmt):
+    buf = io.BytesIO()
+    Image.new("RGBA", (32, 24), (0, 0, 0, 0)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+PNG = fixture("PNG")
 
 
 def response(*rows):
@@ -21,6 +31,21 @@ def response(*rows):
 
 
 class ChartTests(unittest.IsolatedAsyncioTestCase):
+    def test_webp_transcode(self):
+        for mode, expected in [("auto", "png"), ("jpeg", "jpeg")]:
+            prefix, payload = image_payload(fixture("WEBP"), mode).split(",")
+            self.assertEqual(prefix, f"data:image/{expected};base64")
+            with Image.open(io.BytesIO(base64.b64decode(payload))) as img:
+                self.assertEqual(img.format, expected.upper())
+                self.assertEqual(img.size, (32, 24))
+                self.assertEqual(img.getpixel((0, 0)), (255, 255, 255))
+
+    async def test_corrupt_image(self):
+        vision = AsyncMock()
+        with self.assertRaises(OSError):
+            await extract(PNG[:15], "broken", vision)
+        vision.assert_not_awaited()
+
     def test_slots(self):
         self.assertEqual(normalize(ROW), ROW)
         for value, expected in [(0, 0), ("−1.25", -1.25), ("1,234", 1234), ("52％", 52)]:
@@ -62,7 +87,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         (data / "a.png").write_bytes(PNG)
         return SimpleNamespace(data=data, work=root / "out", limit=None, model="mock",
                                max_tokens=4096, host="https://mock.invalid/v1",
-                               force=False, retry_partial=False, retries=0)
+                               force=False, retry_partial=False, retries=0, image_format="auto")
 
     async def test_resume_replay_validate(self):
         args = self.setup_paths()

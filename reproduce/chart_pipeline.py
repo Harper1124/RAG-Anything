@@ -94,6 +94,7 @@ async def run(args, vision):
     work = args.work
     (work / "cache").mkdir(parents=True, exist_ok=True)
     config = dict(model=args.model, host=args.host, max_tokens=args.max_tokens,
+                  image_format=args.image_format, image_encoder="rgb-v1",
                   schema=VERSION, prompt=digest([SYSTEM, PROMPT]), root=str(root))
     write(work / "manifest.json", dump(config))
     records = []
@@ -112,7 +113,8 @@ async def run(args, vision):
                 record = old
         if record is None:
             try:
-                record = await extract(data, key, vision, retries=args.retries, log=raw)
+                record = await extract(data, key, vision, retries=args.retries, log=raw,
+                                       image_format=args.image_format)
             except Exception as exc:
                 record = dict(schema_version=VERSION, chart_id=key, status="failed",
                               observations=[], errors=[{"reason": f"{type(exc).__name__}: {exc}"[:500]}])
@@ -158,6 +160,8 @@ def main():
     parser.add_argument("--host", default=os.getenv("LLM_BINDING_HOST"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--image-format", choices=["auto", "png", "jpeg"], default="auto",
+                        help="Wire format. Auto converts WebP to PNG and keeps JPEG.")
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--retry-partial", action="store_true")

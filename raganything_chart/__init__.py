@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import math
 import re
@@ -35,15 +36,29 @@ def digest(obj):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def image_payload(data):
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        mime = "image/png"
-    elif data.startswith(b"\xff\xd8\xff"):
-        mime = "image/jpeg"
-    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        mime = "image/webp"
-    else:
-        raise ValueError("Expected PNG, JPEG or WebP")
+def image_payload(data, image_format="auto"):
+    """Send real PNG/JPEG bytes, even for WebP charts with a .png suffix."""
+    if image_format not in ("auto", "png", "jpeg"):
+        raise ValueError("Expected auto, png or jpeg")
+    try:
+        from PIL import Image, ImageOps, features
+    except ImportError as exc:
+        raise RuntimeError("Chart images require Pillow: python -m pip install Pillow") from exc
+    if data[8:12] == b"WEBP" and not features.check("webp"):
+        raise RuntimeError("Pillow lacks WebP support. Install a WebP-enabled Pillow wheel.")
+    with Image.open(io.BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as src:
+        src.load()
+        if image_format == "auto":
+            image_format = "jpeg" if src.format == "JPEG" else "png"
+        if src.format.lower() != image_format or src.mode != "RGB" or src.getexif().get(274, 1) != 1:
+            rgba = ImageOps.exif_transpose(src).convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, "white")
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
+            output = io.BytesIO()
+            options = {"quality": 98, "subsampling": 0} if image_format == "jpeg" else {}
+            rgb.save(output, format=image_format.upper(), **options)
+            data = output.getvalue()
+    mime = "image/" + image_format
     return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
 
 
@@ -137,9 +152,10 @@ def parse_response(raw, chart_id):
                 errors=errors, status="failed" if not rows else "partial" if errors else "ok")
 
 
-async def extract(data, chart_id, vision, context=None, retries=1, log=None):
+async def extract(data, chart_id, vision, context=None, retries=1, log=None,
+                  image_format="auto"):
     """vision follows the existing vision_model_func(prompt, messages=...) API."""
-    image = image_payload(data)
+    image = image_payload(data, image_format)
     prompt = PROMPT + json.dumps(context or {}, ensure_ascii=False)
     best = None
     for attempt in range(retries + 1):

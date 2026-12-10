@@ -48,9 +48,12 @@ head -n 1 exp/chart_s3_rag/seeds.jsonl | python -m json.tool --no-ensure-ascii
 
 复用 3.2 保存的种子文件和同一版 `seed_index.json`。默认以首位种子的观测为起点，
 沿指标、回答类别、受访分组、主体或主题查找其他图的观测。桥接路径记录来源图、
-来源断言、共享实体和目标断言。没有可用观测的图不参与扩展。已知年份冲突的观测被过滤。
+来源断言、共享实体和目标断言。没有可用观测的图不参与扩展。
 
-重排保留首位图，其余候选按直接召回分、共享实体分，以及对查询槽位或年份的新增覆盖排序。
+扩展和重排按子问题解析年份及实体槽位。只对对应子问题检查年份冲突，
+“同年”或 `the same period` 等显式指代可继承前文年份。重排保留首位种子，
+依次选择能补足或增强尚未充分覆盖的子问题的图。输出中的 `subquestions`、
+`subquestion_scores` 和 `expansion_paths` 可用于复核。
 默认给最多三张种子图和三张最终图。标准证据只用于评分，既不参与扩展也不传给回答模型。
 `recall.json` 给出至少命中、命中全部、逐题平均图表召回率以及不可检索的证据。
 
@@ -68,6 +71,10 @@ python -m reproduce.chart_expand expand \
 
 python -m json.tool --no-ensure-ascii "$OUT/recall.json"
 ```
+
+如果已经运行过上面的服务器实验，可以把旧 `expanded.jsonl` 直接传给 `--seeds`。
+其中的 `seeds` 字段保留了原始 3.2 排名。将 `--out` 指向新目录即可在同一批种子上
+验证子问题重排，无需重新调用向量服务。
 
 如果标准证据存放在工作目录，用 `--gold "$WORK/question_evidence.jsonl"`。
 单种子诊断可加 `--seed-k 1` 并另选输出目录。诊断仍与最初的三张种子比较。

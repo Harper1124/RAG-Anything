@@ -1,10 +1,9 @@
 """Shared-entity chart expansion and query-aware evidence reranking."""
 
 import math
-import re
 from collections import defaultdict
 
-from .retrieval import retrieve
+from .subquestions import clause_matches, observation_years
 
 BRIDGE_WEIGHTS = {
     "answer_category": 0.85, "respondent_group": 0.85, "metric": 0.75,
@@ -20,15 +19,15 @@ def expand(index, initial, *, aliases=None, top_k=3, evidence_k=3, anchor_k=1, s
         raise ValueError("retrieval budgets must be positive")
     nodes, records = index["nodes"], index["records"]
     seeds = initial["seeds"][:seed_k]
-    query_years = set(initial["slots"]["time"])
-    requested = {hit["entity_id"] for kind, hits in initial["slots"].items()
-                 if kind != "time" for hit in hits}
     if not seeds:
-        return dict(**initial, ranked=[], expanded_candidates=[])
+        return {**initial, "ranked": [], "expanded_candidates": [], "subquestions": []}
+    clauses, matches = clause_matches(index, initial["question"], aliases)
+    query_years = {year for clause in clauses for year in clause["slots"]["time"]}
+    requested = {hit["entity_id"] for clause in clauses
+                 for kind, hits in clause["slots"].items() if kind != "time" for hit in hits}
     by_entity = defaultdict(list)
     chart_counts = defaultdict(set)
     seed_charts = set()
-    seed_scores = {}
     for seed in seeds:
         chart = seed["chart_entity_id"]
         if nodes.get(chart, {}).get("source", {}).get("chart_id") != seed["chart_id"]:
@@ -42,16 +41,11 @@ def expand(index, initial, *, aliases=None, top_k=3, evidence_k=3, anchor_k=1, s
                 for key in source_keys
             ):
                 raise ValueError(f"seed and graph observation disagree: {obs}")
-            seed_scores[obs] = evidence
     for obs, record in records.items():
         for key in record["ids"]:
             by_entity[key].append(obs)
             chart_counts[key].add(record["row"]["chart_entity_id"])
     chart_total = len({r["row"]["chart_entity_id"] for r in records.values()})
-    direct = retrieve(index, initial["question"], aliases=aliases, top_k=chart_total,
-                      evidence_k=len(records))
-    direct_scores = {e["observation_entity_id"]: e for chart in direct["seeds"]
-                     for e in chart["evidence"]}
     paths = defaultdict(list)
     for seed in seeds[:anchor_k]:
         for evidence in seed["evidence"][:evidence_k]:
@@ -68,8 +62,7 @@ def expand(index, initial, *, aliases=None, top_k=3, evidence_k=3, anchor_k=1, s
                     row = records[obs]["row"]
                     if row["chart_entity_id"] == seed["chart_entity_id"]:
                         continue
-                    # Broad links need independent query evidence or an explicit mention.
-                    if kind in {"subject", "topic"} and key not in requested and obs not in direct_scores:
+                    if obs not in matches:
                         continue
                     paths[obs].append(dict(
                         seed_chart_id=seed["chart_id"], seed_observation_id=origin,
@@ -79,43 +72,71 @@ def expand(index, initial, *, aliases=None, top_k=3, evidence_k=3, anchor_k=1, s
                     ))
 
     candidates = defaultdict(list)
-    for obs in sorted(set(seed_scores) | paths.keys()):
+    for obs, support in sorted(matches.items()):
         row = records[obs]["row"]
-        periods = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", row["qualifiers"] or ""))
-        if periods and query_years and not periods.intersection(query_years):
+        if obs not in paths and row["chart_entity_id"] not in seed_charts:
             continue
-        direct_score = seed_scores.get(obs, direct_scores.get(obs, {})).get("score", 0)
+        periods = observation_years(row["qualifiers"])
+        direct_score = max(support.values())
         bridge_score = max((p["weight"] for p in paths[obs]), default=0)
-        matches = requested.intersection(records[obs]["ids"])
+        matched_ids = requested.intersection(records[obs]["ids"])
         candidates[row["chart_entity_id"]].append(dict(
-            **row, matched_ids=sorted(matches), matched_years=sorted(periods & query_years),
+            **row, matched_ids=sorted(matched_ids), matched_years=sorted(periods & query_years),
             direct_score=direct_score, bridge_score=bridge_score,
-            score=round(direct_score + bridge_score, 6),
+            score=round(direct_score + 0.15 * bridge_score, 6),
+            subquestion_scores=support,
             expansion_paths=sorted(paths[obs], key=lambda p: -p["weight"]),
         ))
-    for evidence in candidates.values():
-        evidence.sort(key=lambda e: (-e["score"], e["observation_entity_id"]))
+    if not candidates:
+        return {**initial, "ranked": [dict(s, origin="seed") for s in seeds[:top_k]],
+                "expanded_candidates": [], "subquestions": clauses}
+    # Keep lower-scoring seeds available as fallbacks when a rule misses a paraphrase.
+    for seed in seeds:
+        chart = seed["chart_entity_id"]
+        if chart not in candidates and seed["evidence"]:
+            candidates[chart] = [dict(e, subquestion_scores={}, expansion_paths=[], score=0)
+                                 for e in seed["evidence"][:evidence_k]]
     expanded_candidates = sorted(nodes[k]["source"]["chart_id"] for k in candidates.keys() - seed_charts)
+    best_scores = {clause["id"]: max(
+        (e["subquestion_scores"].get(clause["id"], 0) for evidence in candidates.values()
+         for e in evidence), default=0,
+    ) for clause in clauses}
     ranked = []
-    covered, covered_years = set(), set()
-    while candidates and len(ranked) < top_k:
-        def rank(key):
-            first = candidates[key][0]
-            gain = (0.5 * len(set(first["matched_ids"]) - covered)
-                    + 0.5 * len(set(first["matched_years"]) - covered_years))
-            return first["score"] + gain
+    covered = defaultdict(float)
 
+    def select_evidence(evidence, coverage):
+        selected = []
+        gains = 0
+        coverage = coverage.copy()
+        remaining = evidence.copy()
+
+        def gain(item):
+            return sum(max(0, score / best_scores[key] - coverage[key])
+                       for key, score in item["subquestion_scores"].items())
+
+        while remaining and len(selected) < evidence_k:
+            item = min(remaining, key=lambda e: (-gain(e), -e["score"], e["observation_entity_id"]))
+            gains += gain(item)
+            for key, score in item["subquestion_scores"].items():
+                coverage[key] = max(coverage[key], score / best_scores[key])
+            selected.append(item)
+            remaining.remove(item)
+        return gains, selected, coverage
+
+    seed_order = {s["chart_entity_id"]: rank for rank, s in enumerate(seeds)}
+    while candidates and len(ranked) < top_k:
+        choices = {key: select_evidence(rows, covered) for key, rows in candidates.items()}
         primary = seeds[0]["chart_entity_id"]
         chart = primary if not ranked and primary in candidates else min(
-            candidates, key=lambda key: (-rank(key), key)
+            choices, key=lambda key: (-choices[key][0], -choices[key][1][0]["score"],
+                                       seed_order.get(key, len(seeds)), key)
         )
-        score = rank(chart)
-        evidence = candidates.pop(chart)[:evidence_k]
-        covered.update(evidence[0]["matched_ids"])
-        covered_years.update(evidence[0]["matched_years"])
+        gain, evidence, covered = choices[chart]
+        candidates.pop(chart)
         ranked.append(dict(
             chart_id=nodes[chart]["source"]["chart_id"], chart_entity_id=chart,
-            score=round(score, 6), origin="seed" if chart in seed_charts else "expanded",
+            score=round(gain, 6), origin="seed" if chart in seed_charts else "expanded",
             evidence=evidence,
         ))
-    return dict(**initial, ranked=ranked, expanded_candidates=expanded_candidates)
+    return {**initial, "ranked": ranked, "expanded_candidates": expanded_candidates,
+            "subquestions": clauses}

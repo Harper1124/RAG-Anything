@@ -6,6 +6,7 @@ from pathlib import Path
 
 from raganything_chart.expansion import expand
 from raganything_chart.retrieval import custom_kg, prepare_index, retrieve, vector_hits
+from raganything_chart.subquestions import clause_matches, observation_years
 from reproduce.chart_answer import parse_answer
 
 
@@ -35,6 +36,37 @@ def fixture():
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_complementary_clause_evidence_with_independent_years(self):
+        nodes, edges, rows = fixture()
+        index = prepare_index(nodes, edges, rows)
+        index["nodes"]["rent"] = dict(kind="metric", canonical_label="Apartment preference")
+
+        def add_chart(key, metric, text, year):
+            chart = key + "-chart"
+            row = dict(rows[0], chart_entity_id=chart, observation_entity_id=key, metric_id=metric,
+                       answer_category_id=None, qualifiers=year)
+            row["source"] = dict(row["source"], chart_id=key + ".png", chart_key=chart, assertion=text)
+            index["nodes"][chart] = dict(kind="chart", source=row["source"])
+            index["nodes"][key] = dict(kind="observation")
+            index["records"][key] = dict(
+                row=row, ids=["population", "group", metric], text=text,
+                tokens=text.casefold().split(),
+            )
+
+        add_chart("redundant", "metric", "Urban Housing preference", "2023")
+        add_chart("complement", "rent", "Urban Apartment preference", "2019–2021")
+        question = "Urban housing preference in 2023? What was apartment preference?"
+        initial = retrieve(index, question, top_k=2)
+        self.assertEqual({s["chart_id"] for s in initial["seeds"]}, {"a.png", "redundant.png"})
+        result = expand(index, initial, top_k=2)
+        self.assertEqual([c["slots"]["time"] for c in result["subquestions"]], [["2023"], []])
+        self.assertEqual(result["ranked"][1]["chart_id"], "complement.png")
+        self.assertEqual(set(result["ranked"][1]["evidence"][0]["subquestion_scores"]), {2})
+        clauses, matches = clause_matches(index, question.replace("preference?", "preference that year?"))
+        self.assertEqual(clauses[1]["slots"]["time"], ["2023"])
+        self.assertNotIn("complement", matches)
+        self.assertIn("2020", observation_years("2019–2021"))
+
     def test_bridge_adds_independent_chart_and_preserves_source(self):
         nodes, edges, rows = fixture()
         second = dict(rows[0], observation_entity_id="obs2", chart_entity_id="chart2")

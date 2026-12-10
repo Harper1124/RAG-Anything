@@ -130,3 +130,51 @@ class ChartAlignmentTests(unittest.TestCase):
             self.assertEqual(standalone["source"]["resolved_image"], str(image.resolve()))
             self.assertEqual(standalone["source"]["image_sha256"],
                              hashlib.sha256(b"changed").hexdigest())
+
+    def test_simple_graph_exports_roles_without_promoting_unresolved_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "observations.jsonl"
+            a = observation("a.png", "Urban", "Total")
+            b = observation("b.png", "Education", "Unknown measure")
+            source.write_text("\n".join(map(json.dumps, (a, b))), encoding="utf-8")
+            empty_chart = dict(slot_mode="simple", chart_id="c.png",
+                               image="/original/c.png", status="failed")
+            (root / "charts.jsonl").write_text("\n".join(map(json.dumps, (
+                dict(slot_mode="simple", chart_id=r["chart_id"], image=r["image"])
+                for r in (a, b)
+            ))) + "\n" + json.dumps(empty_chart), encoding="utf-8")
+            context = root / "context.json"
+            context.write_text(json.dumps({
+                r: dict(topic="Housing", population="U.S. adults",
+                        metric="Housing preference", default_answer="Large homes")
+                for r in ("a.png", "b.png", "c.png")
+            }), encoding="utf-8")
+            out = root / "aligned"
+            result = build(source, out, namespace="test", context_path=context)
+            self.assertEqual(result["entity_types"]["Chart"], 3)
+            self.assertEqual(result["entity_types"]["Observation"], 2)
+            self.assertEqual(result["entity_types"]["Topic"], 1)
+            self.assertEqual(result["relations"], 1)
+
+            def exported(name):
+                return [json.loads(r) for r in (out / f"{name}.jsonl").read_text(
+                    encoding="utf-8",
+                ).splitlines()]
+
+            nodes = {e["entity_id"]: e for e in exported("entities")}
+            edges = exported("graph_edges")
+            self.assertTrue(all(e["source_id"] in nodes and e["target_id"] in nodes for e in edges))
+            held, = exported("unresolved_observations")
+            held_id = held["observation_entity_id"]
+            self.assertEqual(nodes[held_id]["status"], "unresolved")
+            self.assertFalse(any(e["source_id"] == held_id for e in edges))
+            self.assertEqual([e["predicate"] for e in edges if e["target_id"] == held_id],
+                             ["has_observation"])
+            relation, = exported("relations")
+            self.assertEqual(nodes[relation["observation_entity_id"]]["source"]["assertion"],
+                             a["assertion"])
+            self.assertEqual(
+                {e["predicate"] for e in edges if e["source_id"] == relation["observation_entity_id"]},
+                {"about_subject", "measures", "has_answer_category", "applies_to_group"},
+            )

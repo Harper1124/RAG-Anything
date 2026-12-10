@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from raganything_chart.alignment import align_observations, label_key
+from raganything_chart.chart_graph import build_simple_graph
 from reproduce.chart_pipeline import dump, write
 
 
@@ -42,15 +43,33 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
     for chart_id, context in contexts.items():
         if not isinstance(context, dict):
             raise ValueError(f"invalid chart context for {chart_id}")
-        for name in ("population", "metric", "default_answer", "group_scope", "review_reason"):
+        for name in ("population", "metric", "default_answer", "group_scope", "review_reason", "topic"):
             if name in context and (not isinstance(context[name], str) or not context[name].strip()):
                 raise ValueError(f"context {name} must be nonempty text for {chart_id}")
         if context.get("subject_role") not in (None, "group", "answer"):
             raise ValueError(f"invalid subject_role for {chart_id}")
+        if context.get("subject_type") not in (None, "Population", "Organization", "Model", "ComparisonTarget"):
+            raise ValueError(f"invalid subject_type for {chart_id}")
         answers = context.get("answers", {})
         if not isinstance(answers, dict) or not all(isinstance(v, str) and v.strip() for v in answers.values()):
             raise ValueError(f"invalid answers for {chart_id}")
         context["answers"] = {label_key(key): value for key, value in answers.items()}
+
+    def check_source(chart_id, mode, image):
+        if image_root is not None:
+            root = image_root.resolve()
+            path = (root / chart_id).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f"missing image under --image-root: {chart_id}")
+            chart = charts.setdefault(chart_id, dict(slot_mode=mode, image=image))
+            sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            if chart.get("sha256") and chart["sha256"] != sha:
+                raise ValueError(f"image SHA-256 mismatch: {chart_id}")
+            chart.update(resolved_image=str(path), sha256=sha)
+        if mode == "simple":
+            expected = contexts.get(chart_id, {}).get("image_sha256")
+            if expected and charts.get(chart_id, {}).get("sha256") != expected:
+                raise ValueError(f"chart context does not match image SHA-256: {chart_id}")
 
     def observations():
         checked_charts = set()
@@ -58,24 +77,13 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
             chart_id = row["chart_id"]
             if chart_path.is_file() and chart_id not in charts:
                 raise ValueError(f"missing chart metadata: {chart_id}")
-            if image_root is not None and chart_id not in checked_charts:
-                root = image_root.resolve()
-                path = (root / chart_id).resolve()
-                if not path.is_relative_to(root) or not path.is_file():
-                    raise ValueError(f"missing image under --image-root: {chart_id}")
-                if chart_id not in charts:
-                    charts[chart_id] = dict(slot_mode=row["slot_mode"], image=row["image"])
-                chart = charts[chart_id]
-                sha = hashlib.sha256(path.read_bytes()).hexdigest()
-                if chart.get("sha256") and chart["sha256"] != sha:
-                    raise ValueError(f"image SHA-256 mismatch: {chart_id}")
-                chart.update(resolved_image=str(path), sha256=sha)
-            if row["slot_mode"] == "simple" and chart_id not in checked_charts:
-                expected = contexts.get(chart_id, {}).get("image_sha256")
-                if expected and charts.get(chart_id, {}).get("sha256") != expected:
-                    raise ValueError(f"chart context does not match image SHA-256: {chart_id}")
-            checked_charts.add(chart_id)
+            if chart_id not in checked_charts:
+                check_source(chart_id, row["slot_mode"], row["image"])
+                checked_charts.add(chart_id)
             yield row
+        for chart_id, chart in charts.items():
+            if chart_id not in checked_charts and chart["slot_mode"] == "simple":
+                check_source(chart_id, chart["slot_mode"], chart["image"])
 
     rules = json.loads(aliases.read_text(encoding="utf-8-sig")) if aliases else []
     if not isinstance(rules, list):
@@ -84,17 +92,27 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
         observations(), namespace=namespace, aliases=rules, charts=charts, contexts=contexts,
     )
     entities, relations = result["entities"], result["relations"]
+    graph_edges = []
+    if result["slot_mode"] == "simple" or (
+        result["slot_mode"] is None and charts and all(c["slot_mode"] == "simple" for c in charts.values())
+    ):
+        entities, graph_edges = build_simple_graph(
+            result, namespace=namespace, charts=charts, contexts=contexts,
+        )
     shared = [entity for entity in entities if len(entity["charts"]) > 1]
     summary = dict(
         namespace=namespace, slot_mode=result["slot_mode"],
         charts_with_relations=len({r["source"]["chart_key"] for r in relations}),
         entities=len(entities), relations=len(relations),
+        entity_types=dict(Counter(e.get("entity_type", e["kind"]) for e in entities)),
+        graph_edges=len(graph_edges),
         input_observations=len(relations) + len(result["unresolved"]),
         unresolved_observations=len(result["unresolved"]),
         shared_subjects=sum(e["kind"] == "subject" for e in shared),
         shared_metrics=sum(e["kind"] == "metric" for e in shared),
         shared_answer_categories=sum(e["kind"] == "answer_category" for e in shared),
         shared_respondent_groups=sum(e["kind"] == "respondent_group" for e in shared),
+        shared_topics=sum(e["kind"] == "topic" for e in shared),
         chart_context=str(context_path) if context_path else None,
         candidate_groups=len(result["candidates"]),
         review_flags=dict(Counter(flag for r in relations for flag in r["review_flags"])),
@@ -105,6 +123,7 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
         ("entities", entities), ("relations", relations), ("shared_entities", shared),
         ("alignment_candidates", result["candidates"]),
         ("unresolved_observations", result["unresolved"]),
+        ("graph_edges", graph_edges),
     ):
         write(output / f"{name}.jsonl", "".join(dump(row) + "\n" for row in rows))
     write(output / "summary.json", dump(summary) + "\n")

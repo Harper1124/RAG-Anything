@@ -4,6 +4,21 @@
 
 Simple V3 把基础指标、回答类别和受访分组分别建成实体。关系中的 `metric_id` 只指基础指标，`answer_category_id` 随指标区分回答方向，`respondent_groups` 可同时引用多个分组，例如城市居民和共和党支持者或倾向者。原主体、原指标、数值、限定条件和断言文本照常保留。面板标题只用于识别分组维度。
 
+## Simple V3 图结构
+
+图表、观测、主体、指标和主题是核心节点。主体可由已核对的上下文标为 Population、Organization 或 Model。以色列冲突图中的比较对象对标为 ComparisonTarget。主题取自上下文的 `topic` 字段，缺少已核对主题的图表可以只保留 Chart 节点。回答类别是指标的选项节点，受访分组是限定观测适用范围的 Population 节点。
+
+| 边 | 含义 |
+|---|---|
+| `Chart → has_observation → Observation` | 原图提供了该断言的证据 |
+| `Chart → about_topic → Topic` | 图表所属主题，可跨图共享 |
+| `Observation → about_subject → 主体` | 观测针对的总体或对象 |
+| `Observation → measures → Metric` | 图表测量的基础指标 |
+| `Observation → has_answer_category → AnswerCategory` | 该数值对应的回答或结果类别 |
+| `Observation → applies_to_group → Population` | 该观测适用的子群，可有多个条件 |
+
+`unresolved` 观测只有原图来源边，保留原始断言及复核原因。没有断言的失败图在提供 `charts.jsonl` 时也有 Chart 节点。面板是原图中的独立绘图区，例如 `02_02` 按党派、族裔、年龄和教育划分的四个小图。`panel_title_without_respondent_group` 表示断言只写出面板标题，没有具体系列分组。`multiple_periods_for_value` 表示单个读数绑定多个离散时点。`audited_panel_and_segment_binding_errors` 表示人工核对发现面板或堆叠分段错绑，`audited_time_or_series_binding_errors` 表示人工核对发现时间或系列错绑。同一断言可以有多个复核原因。
+
 ## 在服务器上复测
 
 ```bash
@@ -11,7 +26,7 @@ python -m unittest discover -s tests -p 'test_chart_alignment.py' -v
 
 python -m reproduce.chart_align \
   --input exp/chart_simple_v3/observations.jsonl \
-  --work exp/chart_stage2_simple_v3_roles \
+  --work exp/chart_stage2_simple_v3_graph \
   --namespace chart-mrag \
   --chart-context reproduce/chart_simple_v3_context.json \
   --image-root data/my_charts
@@ -35,6 +50,7 @@ python -m reproduce.chart_align \
 |---|---|
 | `entities.jsonl` | 实体 ID、角色、规范名称、原始提及、对齐规则和图表列表 |
 | `relations.jsonl` | 主体 ID、指标 ID、数值、限定条件和来源，包括断言 ID、文本、图表、原图路径、页码及定位线索 |
+| `graph_edges.jsonl` | Simple V3 的图节点间关系，边的两个端点都可在实体文件中找到 |
 | `shared_entities.jsonl` | 至少出现在两张图表的实体，可供之后的多图检索使用 |
 | `alignment_candidates.jsonl` | 未自动合并的重复歧义标签及对应图表和实体 ID |
 | `unresolved_observations.jsonl` | 角色不明确或已知读图有误的断言，保留原槽位、来源、待核查角色和原因 |

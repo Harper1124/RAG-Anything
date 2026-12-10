@@ -12,7 +12,8 @@
       "Favorable Very favorable": "Very favorable",
       "Favorable Somewhat favorable": "Somewhat favorable"
     },
-    "visual_review": true
+    "visual_review": true,
+    "topic": "Israeli public opinion and society"
   },
   "chart_00001_02.png": {
     "image_sha256": "6a4677c04f56cb017e8217767eede375fe573868c36dd74e43b7b9eb55717464",
@@ -20,7 +21,9 @@
     "answers": {
       "Very strong conflicts": "Very strong",
       "Strong conflicts": "Strong"
-    }
+    },
+    "topic": "Perceived social conflict in Israel",
+    "subject_type": "ComparisonTarget"
   },
   "chart_00001_03.png": {
     "image_sha256": "154b9a1f43b55a75f450a7d52b5c4d6aafc8257dca4b50e229cec26ad36a76ea",
@@ -29,7 +32,9 @@
     "answers": {
       "Very strong or strong conflicts": "Very strong or strong"
     },
-    "visual_review": true
+    "visual_review": true,
+    "topic": "Perceived social conflict in Israel",
+    "subject_type": "ComparisonTarget"
   },
   "chart_00002_01.png": {
     "image_sha256": "bffb65aed068c990d45afb1fbc31429509dbc75578b1d0ecebe2ea6207717b00",
@@ -39,7 +44,8 @@
     "answers": {
       "Larger and farther apart, but schools, stores and restaurants are several miles away": "Larger, farther-apart houses with distant amenities",
       "Smaller and closer to each other, but schools, stores and restaurants are within walking distance": "Smaller, closer-together houses with walkable amenities"
-    }
+    },
+    "topic": "U.S. community housing preferences"
   },
   "chart_00002_02.png": {
     "image_sha256": "fb65c5932b8a5734983d2e310c67f6cc4030a5fcf7ca878305b7a683b3b8e4f0",
@@ -47,7 +53,8 @@
     "metric": "Preference for community housing layout",
     "default_answer": "Larger, farther-apart houses with distant amenities",
     "point_dates": true,
-    "review_reason": "audited_time_or_series_binding_errors"
+    "review_reason": "audited_time_or_series_binding_errors",
+    "topic": "U.S. community housing preferences"
   },
   "chart_00002_06.png": {
     "image_sha256": "4cce33849cf4c698b97f16f1fc49796f57feb78eb696fc279bad9761baee8df2",
@@ -57,13 +64,15 @@
     "answers": {
       "Larger and farther apart, but schools, stores and restaurants are several miles away": "Larger, farther-apart houses with distant amenities",
       "Smaller and closer to each other, but schools, stores and restaurants are within walking distance": "Smaller, closer-together houses with walkable amenities"
-    }
+    },
+    "topic": "U.S. community housing preferences"
   },
   "chart_00002_08.png": {
     "image_sha256": "1312c5517984a53f928c2ddce0bd9f1885654e95439f9b83649da643c7a659f9",
     "population": "U.S. adults",
     "metric": "Preference for community housing layout",
-    "default_answer": "Larger, farther-apart houses with distant amenities"
+    "default_answer": "Larger, farther-apart houses with distant amenities",
+    "topic": "U.S. community housing preferences"
   },
   "chart_00003_02.png": {
     "image_sha256": "8814720e2133ab65b8c87e6a59debd6f7447deca0454ac9c7bad4a5c65f3e0a2",
@@ -76,10 +85,16 @@
       "Unable to find work": "Unable to find work",
       "In school": "In school"
     },
-    "visual_review": true
+    "visual_review": true,
+    "topic": "Parents and paid employment"
   },
   "chart_00003_03.png": {
     "image_sha256": "6526ce8c74e02303b71741455e3b34a6271c03669725274b21223a39bb27679b",
-    "review_reason": "audited_panel_and_segment_binding_errors"
+    "review_reason": "audited_panel_and_segment_binding_errors",
+    "topic": "Parents and paid employment"
+  },
+  "chart_00003_01.png": {
+    "image_sha256": "d24767471f1ffefacd4d4dab82a850e6ce6708b123e7070a9a379d7705392c71",
+    "topic": "Parents and paid employment"
   }
 }

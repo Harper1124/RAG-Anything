@@ -19,6 +19,39 @@ def observation(chart, subject, metric="Support for the proposal", qualifier="20
 
 
 class ChartAlignmentTests(unittest.TestCase):
+    def test_reviewed_points_restore_a_held_chart_with_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = observation("a.png", "Education", "Unknown")
+            (root / "a.png").write_bytes(b"fixture")
+            manifest = dict(chart_id="a.png", image=original["image"], slot_mode="simple",
+                            status="partial", sha256=hashlib.sha256(b"fixture").hexdigest())
+            source = root / "observations.jsonl"
+            source.write_text(json.dumps(original), encoding="utf-8")
+            (root / "charts.jsonl").write_text(json.dumps(manifest), encoding="utf-8")
+            metadata = root / "context.json"
+            metadata.write_text(json.dumps({"a.png": {"review_reason": "known_binding_error"}}),
+                                encoding="utf-8")
+            annotations = root / "reviewed.json"
+            declarations = {"a.png": dict(image_sha256=manifest["sha256"], points=[
+                dict(subject="Adults", metric="Educational attainment", value="42%",
+                     answer_category="College degree", groups=[["age", "30-49"]], mark="Left panel"),
+            ])}
+            annotations.write_text(json.dumps(declarations), encoding="utf-8")
+            out = root / "out"
+            summary = build(source, out, namespace="test", context_path=metadata,
+                            reviewed_path=annotations, image_root=root)
+            self.assertEqual(summary["reviewed_relations"], 1)
+            self.assertEqual(summary["unresolved_observations"], 1)
+            relation = json.loads((out / "relations.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(relation["source"]["extraction_origin"], "reviewed_image_transcription")
+            self.assertEqual(relation["source"]["chart_status"], "partial")
+            self.assertEqual(relation["answer_category"], "College degree")
+            declarations["a.png"]["image_sha256"] = "wrong"
+            annotations.write_text(json.dumps(declarations), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "reviewed chart does not match"):
+                build(source, out, namespace="test", context_path=metadata, reviewed_path=annotations)
+
     def test_exact_alignment_preserves_distinct_observations(self):
         first = observation("a.png", "Group  adults")
         second = observation("b.png", "GROUP adults", qualifier="2024")

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from raganything_chart.alignment import align_observations, label_key
 from raganything_chart.chart_graph import build_simple_graph
+from raganything_chart.reviewed import reviewed_rows
 from reproduce.chart_pipeline import dump, write
 
 
@@ -22,7 +23,8 @@ def read_jsonl(path):
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
 
 
-def build(input_path, output, *, namespace, aliases=None, image_root=None, context_path=None):
+def build(input_path, output, *, namespace, aliases=None, image_root=None, context_path=None,
+          reviewed_path=None):
     if output.resolve() == input_path.parent.resolve():
         raise ValueError("--work must differ from the stage-one directory")
     chart_path = input_path.with_name("charts.jsonl")
@@ -38,6 +40,9 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
     if image_root is not None and not image_root.is_dir():
         raise ValueError("--image-root must be an existing directory")
     contexts = json.loads(context_path.read_text(encoding="utf-8-sig")) if context_path else {}
+    reviewed = json.loads(reviewed_path.read_text(encoding="utf-8-sig")) if reviewed_path else {}
+    if not isinstance(reviewed, dict):
+        raise ValueError("--reviewed must contain a JSON object keyed by chart_id")
     if not isinstance(contexts, dict):
         raise ValueError("--chart-context must contain a JSON object keyed by chart_id")
     for chart_id, context in contexts.items():
@@ -74,6 +79,8 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
     def observations():
         checked_charts = set()
         for row in read_jsonl(input_path):
+            if "reviewed_roles" in row:
+                raise ValueError("reviewed observations must be supplied through --reviewed")
             chart_id = row["chart_id"]
             if chart_path.is_file() and chart_id not in charts:
                 raise ValueError(f"missing chart metadata: {chart_id}")
@@ -84,6 +91,7 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
         for chart_id, chart in charts.items():
             if chart_id not in checked_charts and chart["slot_mode"] == "simple":
                 check_source(chart_id, chart["slot_mode"], chart["image"])
+        yield from reviewed_rows(reviewed, charts)
 
     rules = json.loads(aliases.read_text(encoding="utf-8-sig")) if aliases else []
     if not isinstance(rules, list):
@@ -114,6 +122,8 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None, conte
         shared_respondent_groups=sum(e["kind"] == "respondent_group" for e in shared),
         shared_topics=sum(e["kind"] == "topic" for e in shared),
         chart_context=str(context_path) if context_path else None,
+        reviewed_relations=sum(r["source"].get("extraction_origin") ==
+                               "reviewed_image_transcription" for r in relations),
         candidate_groups=len(result["candidates"]),
         review_flags=dict(Counter(flag for r in relations for flag in r["review_flags"])),
         unused_aliases=result["unused_aliases"],
@@ -138,11 +148,13 @@ def main():
     parser.add_argument("--aliases", type=Path, help="Optional reviewed aliases JSON array")
     parser.add_argument("--image-root", type=Path, help="Verify original images under this directory")
     parser.add_argument("--chart-context", type=Path, help="Reviewed chart metadata for Simple mode")
+    parser.add_argument("--reviewed", type=Path, help="Image-verified observations to add")
     args = parser.parse_args()
     try:
         summary = build(
             args.input, args.work, namespace=args.namespace,
             aliases=args.aliases, image_root=args.image_root, context_path=args.chart_context,
+            reviewed_path=args.reviewed,
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.exit(1, f"chart_align: {exc}\n")

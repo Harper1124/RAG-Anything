@@ -85,3 +85,35 @@ python -m reproduce.chart_expand answer \
   --image-root "$DATA/images" \
   --output "$OUT/answers.jsonl"
 ```
+
+## 补录三张图后的 15 题对照
+
+`chart_reviewed_observations.json` 是对原图中可明确配对的读数所做的人工核对补录。
+它不改写 Simple V3 缓存，原来有错绑的观测仍留在待复核区。`02_02` 中未标注或
+归属不明确的点未补录。每条新增观测带 `source.extraction_origin=reviewed_image_transcription`，
+导入按图片哈希校验。该实验用于观察上游证据覆盖改善后跨图扩展的表现。
+
+```bash
+DATA=data/chart-mrag-00001-00003
+GRAPH=exp/chart_stage2_simple_v3_reviewed
+WORK=exp/chart_s3_reviewed_rag
+OUT=exp/chart_s3_cross15_reviewed_rag
+
+python -m reproduce.chart_align \
+  --input exp/chart_simple_v3/observations.jsonl \
+  --work "$GRAPH" --namespace chart-mrag \
+  --chart-context reproduce/chart_simple_v3_context.json \
+  --reviewed reproduce/chart_reviewed_observations.json \
+  --image-root "$DATA/images"
+
+python -m reproduce.chart_retrieve index --backend lightrag --graph "$GRAPH" --work "$WORK"
+
+python -m reproduce.chart_retrieve query --backend lightrag --work "$WORK" \
+  --queries "$DATA/queries_cross_chart.jsonl" --top-k 3 --evidence-k 3 --vector-k 40
+
+python -m reproduce.chart_expand expand --index "$WORK/seed_index.json" \
+  --seeds "$WORK/seeds.jsonl" --queries "$DATA/queries_cross_chart.jsonl" \
+  --gold "$DATA/question_evidence.jsonl" --out "$OUT" --top-k 3 --evidence-k 3 --anchor-k 1
+
+python -m json.tool --no-ensure-ascii "$OUT/recall.json"
+```

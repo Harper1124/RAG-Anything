@@ -115,10 +115,16 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
         relation_id = digest([chart_key, mode, obs_id])
         answer, groups = None, []
         context = contexts.get(chart_id, {}) if mode == "simple" else {}
+        reviewed = row.get("reviewed_roles")
         if mode == "simple":
-            subject, metric, answer, groups, errors = extract_simple_roles(
-                subject, metric, slots["qualifiers"], context, label_key,
-            )
+            if reviewed is None:
+                subject, metric, answer, groups, errors = extract_simple_roles(
+                    subject, metric, slots["qualifiers"], context, label_key,
+                )
+            else:
+                subject, metric, answer, groups = reviewed
+                provenance["extraction_origin"] = "reviewed_image_transcription"
+                errors = []
             if errors:
                 item = dict(
                     relation_id=relation_id, reasons=errors, slots=slots, source=provenance,
@@ -133,9 +139,9 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
                 continue
             target = metric
         flags = []
-        if chart.get("status") == "partial":
+        if chart.get("status") == "partial" and reviewed is None:
             flags.append("partial_chart")
-        if context.get("visual_review"):
+        if context.get("visual_review") and reviewed is None:
             flags.append("visual_review_required")
         if GENERIC_METRIC.fullmatch(label_key(target)):
             flags.append("underspecified_metric")
@@ -175,7 +181,8 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
             if kind == "answer_category":
                 scope = endpoints[1]
             elif kind == "respondent_group":
-                group_scope = context.get("group_scope") or context.get("population")
+                group_scope = (context.get("group_scope") or context.get("population")
+                               or (subject if reviewed is not None else None))
                 scope = [dimension, label_key(group_scope) if group_scope else (
                     None if method == "reviewed_alias" else chart_key
                 )]

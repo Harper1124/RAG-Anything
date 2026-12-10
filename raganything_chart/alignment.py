@@ -5,8 +5,9 @@ import unicodedata
 from collections import defaultdict
 
 from . import MODES, digest
+from .simple_roles import extract_simple_roles
 
-KINDS = ("subject", "metric")
+KINDS = ("subject", "metric", "answer_category", "respondent_group")
 GENERIC_SUBJECT = re.compile(
     r"(?:total\b.*|all|overall|others?|unknown|group\s*\d*|"
     r"(?:urban|suburban|rural)(?: residents?)?|"
@@ -40,7 +41,7 @@ def alias_index(entries):
     for row in entries:
         kind = row.get("kind")
         if kind not in KINDS:
-            raise ValueError("alias kind must be subject or metric")
+            raise ValueError(f"alias kind must be one of {', '.join(KINDS)}")
         chart = row.get("chart_id")
         if chart is not None:
             chart = required_text(chart, "alias chart_id")
@@ -69,13 +70,15 @@ def extract_entities(slots, mode):
     return subject, full_metric, target, geography
 
 
-def align_observations(observations, *, namespace, aliases=(), charts=None):
+def align_observations(observations, *, namespace, aliases=(), charts=None, contexts=None):
     """Return entity clusters, one measurement edge per observation, and review groups."""
     alias_map = alias_index(aliases)
     matched_aliases = set()
     entities = {}
     relations = {}
+    unresolved = {}
     mode = None
+    contexts = contexts or {}
     if charts is None:
         charts = {}
 
@@ -101,9 +104,39 @@ def align_observations(observations, *, namespace, aliases=(), charts=None):
             doc_id = chart.get("doc_id")
         chart_key = digest([namespace, doc_id, chart_id])
         subject, metric, target, geography = extract_entities(slots, mode)
+        provenance = dict(
+            chart_id=chart_id, chart_key=chart_key, doc_id=doc_id,
+            page_idx=source.get("page_idx"), mark=source.get("mark"),
+            visual=slots.get("visual"), image=image,
+            resolved_image=chart.get("resolved_image"), image_sha256=chart.get("sha256"),
+            chart_status=chart.get("status"), slot_mode=mode, obs_id=obs_id,
+            assertion=required_text(row["assertion"], "assertion"),
+        )
+        relation_id = digest([chart_key, mode, obs_id])
+        answer, groups = None, []
+        context = contexts.get(chart_id, {}) if mode == "simple" else {}
+        if mode == "simple":
+            subject, metric, answer, groups, errors = extract_simple_roles(
+                subject, metric, slots["qualifiers"], context, label_key,
+            )
+            if errors:
+                item = dict(
+                    relation_id=relation_id, reasons=errors, slots=slots, source=provenance,
+                    proposed_roles=dict(
+                        subject=subject, base_metric=metric, answer_category=answer,
+                        respondent_groups=[dict(dimension=dim, label=label) for dim, label in groups],
+                    ),
+                )
+                if relation_id in relations or unresolved.get(relation_id, item) != item:
+                    raise ValueError(f"conflicting observations for {chart_id}, {obs_id}")
+                unresolved[relation_id] = item
+                continue
+            target = metric
         flags = []
         if chart.get("status") == "partial":
             flags.append("partial_chart")
+        if context.get("visual_review"):
+            flags.append("visual_review_required")
         if GENERIC_METRIC.fullmatch(label_key(target)):
             flags.append("underspecified_metric")
         value = slots["value"]
@@ -113,7 +146,13 @@ def align_observations(observations, *, namespace, aliases=(), charts=None):
             flags.append("unspecified_unit")
 
         endpoints = []
-        for kind, label in zip(KINDS, (subject, metric)):
+        specs = [("subject", subject, None), ("metric", metric, None)]
+        if answer:
+            specs.append(("answer_category", answer, None))
+        specs.extend(("respondent_group", label, dimension) for dimension, label in groups)
+        group_refs = []
+        answer_id = None
+        for kind, label, dimension in specs:
             normalized = label_key(label)
             rule = kind, chart_id, normalized
             if rule not in alias_map:
@@ -124,14 +163,24 @@ def align_observations(observations, *, namespace, aliases=(), charts=None):
                 method, scope = "reviewed_alias", None
             else:
                 canonical = normalized
-                ambiguous = (GENERIC_SUBJECT if kind == "subject" else GENERIC_METRIC).fullmatch(
-                    label_key(label if kind == "subject" else target)
+                ambiguous = (
+                    (kind == "subject" and GENERIC_SUBJECT.fullmatch(normalized))
+                    or (kind == "metric" and GENERIC_METRIC.fullmatch(label_key(target)))
                 )
                 if ambiguous:
                     method, scope = "chart_local", chart_key
                 else:
                     method = "exact_normalized"
                     scope = label_key(geography) if kind == "subject" and geography else None
+            if kind == "answer_category":
+                scope = endpoints[1]
+            elif kind == "respondent_group":
+                group_scope = context.get("group_scope") or context.get("population")
+                scope = [dimension, label_key(group_scope) if group_scope else (
+                    None if method == "reviewed_alias" else chart_key
+                )]
+                if not group_scope and method != "reviewed_alias":
+                    method = "chart_local"
             entity_id = digest([namespace, kind, label_key(canonical), scope])
             entity = entities.setdefault(entity_id, dict(
                 entity_id=entity_id, kind=kind, canonical_label=canonical,
@@ -142,22 +191,22 @@ def align_observations(observations, *, namespace, aliases=(), charts=None):
             entity["methods"].add(method)
             entity["charts"][chart_key] = dict(chart_id=chart_id, doc_id=doc_id, image=image)
             endpoints.append(entity_id)
+            if kind == "answer_category":
+                answer_id = entity_id
+            elif kind == "respondent_group":
+                group_refs.append(dict(entity_id=entity_id, dimension=dimension, label=label))
 
-        relation_id = digest([chart_key, mode, obs_id])
         relation = dict(
             relation_id=relation_id, predicate="measured_as",
             subject_id=endpoints[0], metric_id=endpoints[1],
             subject_label=subject, metric_label=metric, qualifiers=slots["qualifiers"],
-            metric_slots=slots["metric"], value=value, review_flags=flags, source=dict(
-                chart_id=chart_id, chart_key=chart_key, doc_id=doc_id,
-                page_idx=source.get("page_idx"), mark=source.get("mark"),
-                visual=slots.get("visual"), image=image,
-                resolved_image=chart.get("resolved_image"), image_sha256=chart.get("sha256"),
-                chart_status=chart.get("status"), slot_mode=mode,
-                obs_id=obs_id, assertion=required_text(row["assertion"], "assertion"),
-            ),
+            metric_slots=slots["metric"], value=value, review_flags=flags, source=provenance,
         )
-        if relation_id in relations and relations[relation_id] != relation:
+        if mode == "simple":
+            relation.update(answer_category=answer, answer_category_id=answer_id,
+                            respondent_groups=group_refs, subject_slot=slots["subject"],
+                            context_applied=bool(context))
+        if relation_id in unresolved or relations.get(relation_id, relation) != relation:
             raise ValueError(f"conflicting observations for {chart_id}, {obs_id}")
         relations[relation_id] = relation
 
@@ -178,6 +227,7 @@ def align_observations(observations, *, namespace, aliases=(), charts=None):
     ]
     return dict(
         slot_mode=mode, entities=entity_rows, relations=[relations[k] for k in sorted(relations)],
+        unresolved=[unresolved[k] for k in sorted(unresolved)],
         candidates=candidate_rows,
         unused_aliases=[dict(kind=k, chart_id=c, label=l) for k, c, l in alias_map if
                         (k, c, l) not in matched_aliases],

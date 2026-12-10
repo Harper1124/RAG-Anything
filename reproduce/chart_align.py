@@ -6,7 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from raganything_chart.alignment import align_observations
+from raganything_chart.alignment import align_observations, label_key
 from reproduce.chart_pipeline import dump, write
 
 
@@ -21,7 +21,7 @@ def read_jsonl(path):
                 raise ValueError(f"{path}:{line_no}: {exc}") from exc
 
 
-def build(input_path, output, *, namespace, aliases=None, image_root=None):
+def build(input_path, output, *, namespace, aliases=None, image_root=None, context_path=None):
     if output.resolve() == input_path.parent.resolve():
         raise ValueError("--work must differ from the stage-one directory")
     chart_path = input_path.with_name("charts.jsonl")
@@ -36,6 +36,21 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None):
             }
     if image_root is not None and not image_root.is_dir():
         raise ValueError("--image-root must be an existing directory")
+    contexts = json.loads(context_path.read_text(encoding="utf-8-sig")) if context_path else {}
+    if not isinstance(contexts, dict):
+        raise ValueError("--chart-context must contain a JSON object keyed by chart_id")
+    for chart_id, context in contexts.items():
+        if not isinstance(context, dict):
+            raise ValueError(f"invalid chart context for {chart_id}")
+        for name in ("population", "metric", "default_answer", "group_scope", "review_reason"):
+            if name in context and (not isinstance(context[name], str) or not context[name].strip()):
+                raise ValueError(f"context {name} must be nonempty text for {chart_id}")
+        if context.get("subject_role") not in (None, "group", "answer"):
+            raise ValueError(f"invalid subject_role for {chart_id}")
+        answers = context.get("answers", {})
+        if not isinstance(answers, dict) or not all(isinstance(v, str) and v.strip() for v in answers.values()):
+            raise ValueError(f"invalid answers for {chart_id}")
+        context["answers"] = {label_key(key): value for key, value in answers.items()}
 
     def observations():
         checked_charts = set()
@@ -55,6 +70,10 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None):
                 if chart.get("sha256") and chart["sha256"] != sha:
                     raise ValueError(f"image SHA-256 mismatch: {chart_id}")
                 chart.update(resolved_image=str(path), sha256=sha)
+            if row["slot_mode"] == "simple" and chart_id not in checked_charts:
+                expected = contexts.get(chart_id, {}).get("image_sha256")
+                if expected and charts.get(chart_id, {}).get("sha256") != expected:
+                    raise ValueError(f"chart context does not match image SHA-256: {chart_id}")
             checked_charts.add(chart_id)
             yield row
 
@@ -62,7 +81,7 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None):
     if not isinstance(rules, list):
         raise ValueError("--aliases must contain a JSON array")
     result = align_observations(
-        observations(), namespace=namespace, aliases=rules, charts=charts,
+        observations(), namespace=namespace, aliases=rules, charts=charts, contexts=contexts,
     )
     entities, relations = result["entities"], result["relations"]
     shared = [entity for entity in entities if len(entity["charts"]) > 1]
@@ -70,8 +89,13 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None):
         namespace=namespace, slot_mode=result["slot_mode"],
         charts_with_relations=len({r["source"]["chart_key"] for r in relations}),
         entities=len(entities), relations=len(relations),
+        input_observations=len(relations) + len(result["unresolved"]),
+        unresolved_observations=len(result["unresolved"]),
         shared_subjects=sum(e["kind"] == "subject" for e in shared),
         shared_metrics=sum(e["kind"] == "metric" for e in shared),
+        shared_answer_categories=sum(e["kind"] == "answer_category" for e in shared),
+        shared_respondent_groups=sum(e["kind"] == "respondent_group" for e in shared),
+        chart_context=str(context_path) if context_path else None,
         candidate_groups=len(result["candidates"]),
         review_flags=dict(Counter(flag for r in relations for flag in r["review_flags"])),
         unused_aliases=result["unused_aliases"],
@@ -80,6 +104,7 @@ def build(input_path, output, *, namespace, aliases=None, image_root=None):
     for name, rows in (
         ("entities", entities), ("relations", relations), ("shared_entities", shared),
         ("alignment_candidates", result["candidates"]),
+        ("unresolved_observations", result["unresolved"]),
     ):
         write(output / f"{name}.jsonl", "".join(dump(row) + "\n" for row in rows))
     write(output / "summary.json", dump(summary) + "\n")
@@ -93,11 +118,12 @@ def main():
     parser.add_argument("--namespace", default="chart", help="Corpus identifier used in stable IDs")
     parser.add_argument("--aliases", type=Path, help="Optional reviewed aliases JSON array")
     parser.add_argument("--image-root", type=Path, help="Verify original images under this directory")
+    parser.add_argument("--chart-context", type=Path, help="Reviewed chart metadata for Simple mode")
     args = parser.parse_args()
     try:
         summary = build(
             args.input, args.work, namespace=args.namespace,
-            aliases=args.aliases, image_root=args.image_root,
+            aliases=args.aliases, image_root=args.image_root, context_path=args.chart_context,
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.exit(1, f"chart_align: {exc}\n")

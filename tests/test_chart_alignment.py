@@ -32,23 +32,60 @@ class ChartAlignmentTests(unittest.TestCase):
         self.assertTrue(all(r["source"]["page_idx"] == 0 for r in result["relations"]))
 
     def test_generic_labels_and_reviewed_aliases(self):
-        rows = [observation("a.png", "Urban", "Total"),
-                observation("b.png", "Urban", "Total"),
-                observation("c.png", "Urban residents", "Total")]
+        rows = [observation("a.png", "Urban"),
+                observation("b.png", "Urban"),
+                observation("c.png", "Urban residents")]
         aliases = [
             dict(kind="subject", chart_id="a.png", label="Urban", canonical="US urban residents"),
             dict(kind="subject", chart_id="c.png", label="Urban residents",
                  canonical="US urban residents"),
         ]
         result = align_observations(rows, namespace="test")
-        self.assertEqual(len(result["entities"]), 6)
+        self.assertEqual(len(result["entities"]), 4)
         self.assertTrue(any(c["label"] == "urban" for c in result["candidates"]))
         result = align_observations(rows, aliases=aliases, namespace="test")
-        shared = [e for e in result["entities"] if len(e["charts"]) > 1]
+        shared = [e for e in result["entities"] if e["kind"] == "subject" and len(e["charts"]) > 1]
         self.assertEqual(len(shared), 1)
         self.assertEqual({c["chart_id"] for c in shared[0]["charts"]}, {"a.png", "c.png"})
-        self.assertTrue(all("underspecified_metric" in r["review_flags"]
-                            for r in result["relations"]))
+
+    def test_simple_roles_and_shared_groups(self):
+        rows = [observation("a.png", "Urban", "Large homes"),
+                observation("b.png", "Urban", "Rep/Lean Rep"),
+                observation("c.png", "Age", "Ages 18-29 preference for less walkable communities")]
+        common = {"population": "U.S. adults", "metric": "Housing preference"}
+        contexts = {
+            "a.png": dict(common, answers={"large homes": "Large homes"}),
+            "b.png": dict(common, default_answer="Large homes"),
+            "c.png": dict(common, default_answer="Large homes"),
+        }
+        result = align_observations(rows, namespace="test", contexts=contexts)
+        self.assertFalse(result["unresolved"])
+        edges = {r["source"]["chart_id"]: r for r in result["relations"]}
+        self.assertEqual(len({r["metric_id"] for r in edges.values()}), 1)
+        self.assertEqual(len({r["answer_category_id"] for r in edges.values()}), 1)
+        self.assertEqual(edges["a.png"]["respondent_groups"][0],
+                         edges["b.png"]["respondent_groups"][0])
+        self.assertEqual(edges["b.png"]["metric_slots"], "Rep/Lean Rep")
+        self.assertEqual(edges["b.png"]["respondent_groups"][1]["dimension"], "party")
+        self.assertEqual(edges["c.png"]["respondent_groups"][0]["label"], "18-29")
+        self.assertEqual(edges["c.png"]["subject_label"], "U.S. adults")
+
+    def test_simple_unresolved_rows_keep_original_source(self):
+        rows = [observation("a.png", "Urban", "Dem/Lean Dem"),
+                observation("b.png", "Education", "Preference for less walkable communities"),
+                observation("c.png", "Age", "Ages 18-29 preference for less walkable communities",
+                            "Sep '19, Apr '23")]
+        result = align_observations(rows, namespace="test", contexts={
+            "c.png": dict(population="U.S. adults", point_dates=True),
+        })
+        self.assertEqual(result["entities"], [])
+        self.assertEqual(result["relations"], [])
+        held = {r["source"]["chart_id"]: r for r in result["unresolved"]}
+        self.assertIn("missing_base_metric", held["a.png"]["reasons"])
+        self.assertIn("panel_title_without_respondent_group", held["b.png"]["reasons"])
+        self.assertIn("multiple_periods_for_value", held["c.png"]["reasons"])
+        self.assertEqual(held["a.png"]["source"]["assertion"], rows[0]["assertion"])
+        self.assertEqual(held["a.png"]["slots"], rows[0]["slots"])
 
     def test_nested_geographic_scope_and_direction(self):
         rows = []

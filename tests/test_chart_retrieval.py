@@ -4,7 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from raganything_chart.expansion import expand
 from raganything_chart.retrieval import custom_kg, prepare_index, retrieve, vector_hits
+from reproduce.chart_answer import parse_answer
 
 
 def fixture():
@@ -33,6 +35,38 @@ def fixture():
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_bridge_adds_independent_chart_and_preserves_source(self):
+        nodes, edges, rows = fixture()
+        second = dict(rows[0], observation_entity_id="obs2", chart_entity_id="chart2")
+        source = dict(second["source"], chart_id="b.png", chart_key="chart2",
+                      image="/images/b.png", obs_id="second", assertion="Urban = 48%")
+        second.update(source=source, value="48%")
+        nodes.extend([
+            dict(entity_id="chart2", kind="chart", canonical_label="b.png", source=source),
+            dict(entity_id="obs2", kind="observation", status="roles_extracted",
+                 source=source, value="48%", qualifiers="2023"),
+        ])
+        edges.extend(dict(
+            source_id=e["source_id"].replace("obs", "obs2").replace("chart", "chart2"),
+            predicate=e["predicate"], target_id="obs2" if e["target_id"] == "obs" else e["target_id"],
+        ) for e in list(edges) if e["target_id"] != "held")
+        index = prepare_index(nodes, edges, rows + [second])
+        initial = retrieve(index, "Urban housing in 2023", top_k=1)
+        result = expand(index, initial, top_k=2)
+        self.assertEqual(len(result["ranked"]), 2)
+        self.assertEqual(result["ranked"][0]["chart_id"], initial["seeds"][0]["chart_id"])
+        new = result["ranked"][1]
+        self.assertEqual(new["origin"], "expanded")
+        paths = new["evidence"][0]["expansion_paths"]
+        self.assertTrue(any(p["entity_id"] == "metric" for p in paths))
+        self.assertTrue(all(p["target_chart_id"] == new["chart_id"] for p in paths))
+
+    def test_answer_rejects_refs_outside_retrieved_charts(self):
+        with self.assertRaisesRegex(ValueError, "citations"):
+            parse_answer('{"answer":"42%","status":"supported","citations":["missing.png"]}', {"a.png"})
+        raw = '{"answer":"42%","status":"partial","citations":["a.png"]}'
+        self.assertEqual(parse_answer(raw, {"a.png"})["citations"], ["a.png"])
+
     def test_slots_time_and_provenance(self):
         index = prepare_index(*fixture())
         self.assertNotIn("held", index["nodes"])

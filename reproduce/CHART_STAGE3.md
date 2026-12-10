@@ -83,15 +83,31 @@ python -m json.tool --no-ensure-ascii "$OUT/recall.json"
 ### 用原图生成答案
 
 沿用现有 `.env` 的 `VISION_MODEL`、`LLM_BINDING_HOST`、`LLM_BINDING_API_KEY`。
-服务接收选中图表及原子断言。图片按证据中的 SHA-256 验证，回答的引用必须来自本题输入图表。
-引用归属通过程序检查，具体读数和答案正确性要对照原图与标准答案另行评估。
+每个子问题单独调用视觉模型，使用全题解析指代并按该子问题的证据排序。服务接收选中图表和原子断言。
+图片按证据中的 SHA-256 验证。短引用映射回原始图表 ID 和可选观测 ID。
+格式或引用校验失败时重试，最终失败的子问题仍保存在 `parts`，其中包含错误和失败回复片段。
 
 ```bash
+DATA=data/chart-mrag-00001-00003
+OUT=exp/chart_s3_cross15_subquestions_rag
+
 python -m reproduce.chart_expand answer \
   --expanded "$OUT/expanded.jsonl" \
   --image-root "$DATA/images" \
-  --output "$OUT/answers.jsonl"
+  --output "$OUT/answers_subquestions.jsonl" \
+&& python -m reproduce.chart_answer_eval \
+  --expanded "$OUT/expanded.jsonl" \
+  --answers "$OUT/answers_subquestions.jsonl" \
+  --gold "$DATA/question_evidence.jsonl" \
+  --image-root "$DATA/images" \
+  --output "$OUT/answer_metrics.json"
 ```
+
+评分阶段单独使用标准答案、证据要点和每个子答案实际引用的原图。整题准确率以题数为分母，
+子问题覆盖率以子问题数为分母，引用支持率以实际作答的子问题数为分母。另报告答案完全正确且
+所有子答案引用均支持的比例。若裁判输出无法校验，报告保留失败记录并将相关分数标为下界。
+可用 `CHART_JUDGE_MODEL`、`CHART_JUDGE_HOST`、`CHART_JUDGE_API_KEY` 配置独立视觉裁判。
+未配置时沿用生成模型和服务配置，分数属于同模型裁判结果。
 
 ## 补录三张图后的 15 题对照
 

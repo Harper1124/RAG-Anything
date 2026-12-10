@@ -7,7 +7,8 @@ from pathlib import Path
 from raganything_chart.expansion import expand
 from raganything_chart.retrieval import custom_kg, prepare_index, retrieve, vector_hits
 from raganything_chart.subquestions import clause_matches, observation_years
-from reproduce.chart_answer import parse_answer
+from reproduce.chart_answer import generate_question, parse_answer
+from reproduce.chart_answer_eval import summarize, validate_judgment
 
 
 def fixture():
@@ -98,6 +99,48 @@ class RetrievalTests(unittest.TestCase):
             parse_answer('{"answer":"42%","status":"supported","citations":["missing.png"]}', {"a.png"})
         raw = '{"answer":"42%","status":"partial","citations":["a.png"]}'
         self.assertEqual(parse_answer(raw, {"a.png"})["citations"], ["a.png"])
+
+    def test_judge_cannot_credit_unanswered_parts(self):
+        answer = dict(id="q", parts=[
+            dict(id=1, status="supported", citations=[{"chart_id": "a.png"}]),
+            dict(id=2, status="invalid_model_output", citations=[]),
+        ])
+        raw = json.dumps(dict(question_correct=True, parts=[
+            dict(id=i, covered=True, correct=True, citations_support=True) for i in (1, 2)
+        ]))
+        judgment = validate_judgment(raw, answer)
+        score = summarize([answer], {"q": judgment})
+        self.assertEqual(score["answer_accuracy"], 0)
+        self.assertEqual(score["subquestion_coverage"], 0.5)
+        self.assertEqual(score["citation_support_rate"], 1)
+
+
+class AnswerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_independent_parts_retry_and_resolve_local_citations(self):
+        candidate = dict(chart_id="a.png", evidence=[
+            dict(source=dict(obs_id="raw-a", assertion="a relevant assertion")),
+        ])
+        charts = [(candidate, dict(type="image_url", image_url={"url": "data:image/jpeg;base64,AA=="}))]
+        question = dict(id="q", question="First value? What was the second?",
+                        subquestions=[dict(id=1, text="First value", slots={"time": ["1989"]}),
+                                      dict(id=2, text="What was the second", slots={"time": []})])
+        seen = []
+
+        async def complete(messages, max_tokens):
+            target = json.loads(messages[1]["content"][0]["text"])
+            seen.append((target["target_id"], target["target_years"]))
+            if len(seen) == 1:
+                return "44%"
+            if target["target_id"] == 1:
+                return 'Here is the result: {"answer":"44%","status":"supported","citations":["C1.E1"]}'
+            return '```json\n{"answer":"60%","status":"supported","citations":["C1"]}\n```'
+
+        result = await generate_question(question, charts, complete)
+        self.assertEqual(seen, [(1, ["1989"]), (1, ["1989"]), (2, [])])
+        self.assertEqual(result["status"], "supported")
+        self.assertEqual([p["answer"] for p in result["parts"]], ["44%", "60%"])
+        self.assertEqual(result["parts"][0]["citations"], [{"chart_id": "a.png", "obs_id": "raw-a"}])
+        self.assertEqual(result["parts"][1]["citations"], [{"chart_id": "a.png"}])
 
     def test_slots_time_and_provenance(self):
         index = prepare_index(*fixture())

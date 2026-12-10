@@ -1,0 +1,23 @@
+{
+  "preference for community housing layout": ["housing", "houses", "homes", "住房", "住宅"],
+  "larger, farther-apart houses with distant amenities": ["larger homes", "larger houses", "less walkable", "更大的住房", "较大住房", "间距更远"],
+  "smaller, closer-together houses with walkable amenities": ["smaller homes", "smaller houses", "more walkable", "较小住房", "步行可达"],
+  "urban": ["城市居民", "城市"],
+  "suburban": ["郊区居民", "郊区"],
+  "rural": ["农村居民", "农村"],
+  "republicans and republican leaners": ["Republican", "Republicans", "Rep/Lean Rep", "共和党"],
+  "democrats and democratic leaners": ["Democrat", "Democrats", "Democratic", "Dem/Lean Dem", "民主党"],
+  "u.s. adults": ["US adults", "American adults", "美国成年人"],
+  "opinion of benjamin netanyahu": ["Netanyahu", "内塔尼亚胡"],
+  "total unfavorable": ["unfavorable", "负面评价"],
+  "total favorable": ["favorable", "正面评价"],
+  "perceived intensity of conflict between groups": ["conflict", "conflicts", "冲突"],
+  "people on the political left and right": ["political left and right", "政治左右翼"],
+  "very strong": ["非常强烈"],
+  "very strong or strong": ["强烈或非常强烈"],
+  "fathers": ["父亲", "dads"],
+  "mothers": ["母亲", "moms"],
+  "reported reason for not working for pay": ["reason for not working", "未就业原因"],
+  "taking care of home/family": ["照顾家庭", "taking care of family"],
+  "ill or disabled": ["生病或残疾", "illness or disability"]
+}

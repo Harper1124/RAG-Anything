@@ -1,0 +1,184 @@
+"""Derive source-backed entity and relation records from chart observations."""
+
+import re
+import unicodedata
+from collections import defaultdict
+
+from . import MODES, digest
+
+KINDS = ("subject", "metric")
+GENERIC_SUBJECT = re.compile(
+    r"(?:total\b.*|all|overall|others?|unknown|group\s*\d*|"
+    r"(?:urban|suburban|rural)(?: residents?)?|"
+    r"white|black|hispanic|asian\*?|men|women|mothers|fathers|working|"
+    r"all parents|stay.at.home.*|(?:ages?\s*)?\d+\s*(?:-\s*\d+|\+)?|"
+    r"rep/lean rep|dem/lean dem|liberal|conserv\.?|mod/lib|cons/mod|"
+    r"postgrad|college grad|some college|hs or less)"
+)
+GENERIC_METRIC = re.compile(
+    r"(?:total\b.*|overall|rate|value|share|percentage|percent|count|"
+    r"education[_ ]level|poverty status|"
+    r"(?:(?:somewhat |very )?(?:un)?favorable\s*)+|"
+    r"strong|very strong|rep/lean rep|dem/lean dem)"
+)
+DASHES = str.maketrans("‐‑‒–—−’", "------'")
+
+
+def label_key(label):
+    return " ".join(unicodedata.normalize("NFKC", label).translate(DASHES).casefold().split())
+
+
+def required_text(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be nonempty text")
+    return value.strip()
+
+
+def alias_index(entries):
+    """Each explicit alias refers to a label in a chart, or to a corpus-wide label."""
+    index = {}
+    for row in entries:
+        kind = row.get("kind")
+        if kind not in KINDS:
+            raise ValueError("alias kind must be subject or metric")
+        chart = row.get("chart_id")
+        if chart is not None:
+            chart = required_text(chart, "alias chart_id")
+        label = label_key(required_text(row.get("label"), "alias label"))
+        canonical = required_text(row.get("canonical"), "alias canonical")
+        key = kind, chart, label
+        if key in index and label_key(index[key]) != label_key(canonical):
+            raise ValueError(f"conflicting aliases for {key}")
+        if chart is None and (GENERIC_SUBJECT if kind == "subject" else GENERIC_METRIC).fullmatch(label):
+            raise ValueError(f"ambiguous alias {label!r} requires chart_id")
+        index[key] = canonical
+    return index
+
+
+def extract_entities(slots, mode):
+    """Keep qualifiers and values on observations, including unstructured text."""
+    if mode == "simple":
+        subject = required_text(slots["subject"], "subject")
+        metric = required_text(slots["metric"], "metric")
+        return subject, metric, metric, None
+    subject = required_text(slots["subject"]["name"], "subject.name")
+    metric = slots["metric"]
+    target = required_text(metric["target"], "metric.target")
+    full_metric = " / ".join(filter(None, (target, metric.get("statistic"), metric.get("direction"))))
+    geography = slots["qualifiers"].get("geography")
+    return subject, full_metric, target, geography
+
+
+def align_observations(observations, *, namespace, aliases=(), charts=None):
+    """Return entity clusters, one measurement edge per observation, and review groups."""
+    alias_map = alias_index(aliases)
+    matched_aliases = set()
+    entities = {}
+    relations = {}
+    mode = None
+    if charts is None:
+        charts = {}
+
+    for row in observations:
+        row_mode = row["slot_mode"]
+        if row_mode not in MODES or mode not in (None, row_mode):
+            raise ValueError("use one slot mode per alignment run")
+        mode = row_mode
+        slots = row["slots"]
+        source = slots["source"]
+        chart_id = required_text(row["chart_id"], "chart_id")
+        if source.get("chart_id") not in (None, chart_id):
+            raise ValueError(f"inconsistent source chart_id: {chart_id}")
+        obs_id = required_text(row["obs_id"], "obs_id")
+        image = required_text(row["image"], "image")
+        chart = charts.get(chart_id, {})
+        if chart and chart["slot_mode"] != mode:
+            raise ValueError(f"inconsistent chart slot mode: {chart_id}")
+        if chart and chart["image"] != image:
+            raise ValueError(f"inconsistent source image: {chart_id}")
+        doc_id = source.get("doc_id")
+        if doc_id is None:
+            doc_id = chart.get("doc_id")
+        chart_key = digest([namespace, doc_id, chart_id])
+        subject, metric, target, geography = extract_entities(slots, mode)
+        flags = []
+        if chart.get("status") == "partial":
+            flags.append("partial_chart")
+        if GENERIC_METRIC.fullmatch(label_key(target)):
+            flags.append("underspecified_metric")
+        value = slots["value"]
+        if (isinstance(value, dict) and not value.get("unit")) or (
+            isinstance(value, str) and re.fullmatch(r"[+-]?[\d.,]+(?:[eE][+-]?\d+)?", value)
+        ):
+            flags.append("unspecified_unit")
+
+        endpoints = []
+        for kind, label in zip(KINDS, (subject, metric)):
+            normalized = label_key(label)
+            rule = kind, chart_id, normalized
+            if rule not in alias_map:
+                rule = kind, None, normalized
+            if rule in alias_map:
+                matched_aliases.add(rule)
+                canonical = alias_map[rule]
+                method, scope = "reviewed_alias", None
+            else:
+                canonical = normalized
+                ambiguous = (GENERIC_SUBJECT if kind == "subject" else GENERIC_METRIC).fullmatch(
+                    label_key(label if kind == "subject" else target)
+                )
+                if ambiguous:
+                    method, scope = "chart_local", chart_key
+                else:
+                    method = "exact_normalized"
+                    scope = label_key(geography) if kind == "subject" and geography else None
+            entity_id = digest([namespace, kind, label_key(canonical), scope])
+            entity = entities.setdefault(entity_id, dict(
+                entity_id=entity_id, kind=kind, canonical_label=canonical,
+                scope=scope, mentions=set(), methods=set(), charts={},
+            ))
+            entity["canonical_label"] = min(entity["canonical_label"], canonical)
+            entity["mentions"].add(label)
+            entity["methods"].add(method)
+            entity["charts"][chart_key] = dict(chart_id=chart_id, doc_id=doc_id, image=image)
+            endpoints.append(entity_id)
+
+        relation_id = digest([chart_key, mode, obs_id])
+        relation = dict(
+            relation_id=relation_id, predicate="measured_as",
+            subject_id=endpoints[0], metric_id=endpoints[1],
+            subject_label=subject, metric_label=metric, qualifiers=slots["qualifiers"],
+            metric_slots=slots["metric"], value=value, review_flags=flags, source=dict(
+                chart_id=chart_id, chart_key=chart_key, doc_id=doc_id,
+                page_idx=source.get("page_idx"), mark=source.get("mark"),
+                visual=slots.get("visual"), image=image,
+                resolved_image=chart.get("resolved_image"), image_sha256=chart.get("sha256"),
+                chart_status=chart.get("status"), slot_mode=mode,
+                obs_id=obs_id, assertion=required_text(row["assertion"], "assertion"),
+            ),
+        )
+        if relation_id in relations and relations[relation_id] != relation:
+            raise ValueError(f"conflicting observations for {chart_id}, {obs_id}")
+        relations[relation_id] = relation
+
+    candidates = defaultdict(list)
+    entity_rows = []
+    for entity in sorted(entities.values(), key=lambda item: item["entity_id"]):
+        entity["mentions"] = sorted(entity["mentions"])
+        entity["methods"] = sorted(entity["methods"])
+        entity["charts"] = [chart for _, chart in sorted(entity["charts"].items())]
+        if entity["methods"] == ["chart_local"]:
+            candidates[entity["kind"], entity["canonical_label"]].append(entity)
+        entity_rows.append(entity)
+    candidate_rows = [
+        dict(kind=kind, label=label, entity_ids=[e["entity_id"] for e in group],
+             charts=[chart for e in group for chart in e["charts"]],
+             reason="ambiguous_label_needs_review")
+        for (kind, label), group in sorted(candidates.items()) if len(group) > 1
+    ]
+    return dict(
+        slot_mode=mode, entities=entity_rows, relations=[relations[k] for k in sorted(relations)],
+        candidates=candidate_rows,
+        unused_aliases=[dict(kind=k, chart_id=c, label=l) for k, c, l in alias_map if
+                        (k, c, l) not in matched_aliases],
+    )

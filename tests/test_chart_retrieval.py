@@ -7,7 +7,7 @@ from pathlib import Path
 from raganything_chart.expansion import expand
 from raganything_chart.retrieval import custom_kg, prepare_index, retrieve, vector_hits
 from raganything_chart.subquestions import clause_matches, observation_years
-from reproduce.chart_answer import generate_question, parse_answer
+from reproduce.chart_answer import generate_question, parse_answer, part_messages
 from reproduce.chart_answer_eval import summarize, validate_judgment
 
 
@@ -103,8 +103,9 @@ class RetrievalTests(unittest.TestCase):
     def test_judge_cannot_credit_unanswered_parts(self):
         answer = dict(id="q", parts=[
             dict(id=1, status="supported", citations=[{"chart_id": "a.png"}]),
-            dict(id=2, status="invalid_model_output", citations=[]),
+            dict(id=2, status="partial", answer="partial", citations=[]),
         ])
+        answer["parts"][0]["answer"] = "42%"
         raw = json.dumps(dict(question_correct=True, parts=[
             dict(id=i, covered=True, correct=True, citations_support=True) for i in (1, 2)
         ]))
@@ -113,12 +114,30 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(score["answer_accuracy"], 0)
         self.assertEqual(score["subquestion_coverage"], 0.5)
         self.assertEqual(score["citation_support_rate"], 1)
+        self.assertEqual(score["counts"]["subquestions"]["placeholder"], 1)
+
+    def test_subquestion_filter_and_image_only_fallback(self):
+        def pair(chart, obs, scores):
+            candidate = dict(chart_id=chart, evidence=[
+                dict(source=dict(obs_id=obs, assertion="relevant assertion"),
+                     value="44%", subquestion_scores=scores),
+            ])
+            return candidate, {"type": "image_url"}
+
+        charts = [pair("a.png", "a", {"1": 2}), pair("b.png", "b", {"2": 2})]
+        question = "First value? What was the second?"
+        _, refs = part_messages(question, dict(id=2, text="Second"), charts)
+        self.assertEqual(set(refs), {"C1", "C1.E1", "b.png"})
+        self.assertEqual(refs["C1.E1"]["obs_id"], "b")
+        _, refs = part_messages(question, dict(id=3, text="Third"), charts)
+        self.assertEqual(set(refs), {"C1", "C2", "a.png", "b.png"})
 
 
 class AnswerTests(unittest.IsolatedAsyncioTestCase):
     async def test_independent_parts_retry_and_resolve_local_citations(self):
         candidate = dict(chart_id="a.png", evidence=[
-            dict(source=dict(obs_id="raw-a", assertion="a relevant assertion")),
+            dict(source=dict(obs_id="raw-a", assertion="a relevant assertion"), value="44%",
+                 subquestion_scores={"1": 2, "2": 1}),
         ])
         charts = [(candidate, dict(type="image_url", image_url={"url": "data:image/jpeg;base64,AA=="}))]
         question = dict(id="q", question="First value? What was the second?",
@@ -131,16 +150,19 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             seen.append((target["target_id"], target["target_years"]))
             if len(seen) == 1:
                 return "44%"
+            if len(seen) == 2:
+                return '{"answer":"56%","status":"supported","citations":["C1.E1"]}'
             if target["target_id"] == 1:
                 return 'Here is the result: {"answer":"44%","status":"supported","citations":["C1.E1"]}'
             return '```json\n{"answer":"60%","status":"supported","citations":["C1"]}\n```'
 
         result = await generate_question(question, charts, complete)
-        self.assertEqual(seen, [(1, ["1989"]), (1, ["1989"]), (2, [])])
+        self.assertEqual(seen, [(1, ["1989"]), (1, ["1989"]), (1, ["1989"]), (2, [])])
         self.assertEqual(result["status"], "supported")
         self.assertEqual([p["answer"] for p in result["parts"]], ["44%", "60%"])
         self.assertEqual(result["parts"][0]["citations"], [{"chart_id": "a.png", "obs_id": "raw-a"}])
         self.assertEqual(result["parts"][1]["citations"], [{"chart_id": "a.png"}])
+        self.assertIn("numeric claim", result["parts"][0]["validation_errors"][1]["error"])
 
     def test_slots_time_and_provenance(self):
         index = prepare_index(*fixture())

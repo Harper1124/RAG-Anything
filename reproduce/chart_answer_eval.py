@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 from reproduce.chart_answer import evidenced_charts, json_object, targets
+from reproduce.chart_answer_validation import SUBSTANTIVE, evidence_value, is_substantive, numeric_consistency
 from reproduce.chart_expand import by_id
 from reproduce.chart_pipeline import dump, write
 
@@ -28,7 +29,25 @@ Return one JSON object with question_correct (boolean) and parts (array).
 Each part has id, covered, correct, citations_support (booleans except id)."""
 
 FLAGS = ("covered", "correct", "citations_support")
-SUBSTANTIVE = {"supported", "partial"}
+
+def cited_evidence(question, part):
+    published = {candidate["chart_id"]: {e["source"]["obs_id"]: e for e in candidate["evidence"]}
+                 for candidate in question["ranked"]}
+    for citation in part["citations"]:
+        chart = citation["chart_id"]
+        obs = citation.get("obs_id")
+        if chart not in published or chart not in part.get("provided_charts", published):
+            raise ValueError(f"citation outside provided charts: {chart}")
+        if obs is not None:
+            if obs not in published[chart] or obs not in part.get("provided_observation_ids", published[chart]):
+                raise ValueError(f"citation outside provided observations: {obs}")
+            yield published[chart][obs]
+
+
+def conflicting_parts(question, answer):
+    return {part["id"] for part in answer["parts"] if not numeric_consistency(
+        part.get("answer"), [evidence_value(e) for e in cited_evidence(question, part)]
+    )}
 
 
 def judge_messages(question, answer, gold, charts):
@@ -54,8 +73,12 @@ def judge_messages(question, answer, gold, charts):
                     raise ValueError(f"citation outside provided observations: {obs_id}")
                 entry["assertion"] = evidence[obs_id]
             cited.append(entry)
-        parts.append({key: part[key] for key in ("id", "question", "answer", "status")} |
-                     {"citations": cited})
+        parts.append(dict(
+            id=part["id"], question=part["question"],
+            answer=part["answer"] if is_substantive(part) else None,
+            status=part["status"] if is_substantive(part) else "unanswered",
+            citations=cited if is_substantive(part) else [],
+        ))
     payload = dict(question=gold["query"], reference_answer=gold["gt_answer"],
                    reference_keypoints=gold["gt_keypoints"], parts=parts)
     content = [dict(type="text", text=dump(payload))]
@@ -64,7 +87,7 @@ def judge_messages(question, answer, gold, charts):
     return [dict(role="system", content=JUDGE), dict(role="user", content=content)]
 
 
-def validate_judgment(raw, answer):
+def validate_judgment(raw, answer, conflicts=()):
     result = json_object(raw)
     parts = result.get("parts")
     expected = {p["id"]: p for p in answer["parts"]}
@@ -77,12 +100,12 @@ def validate_judgment(raw, answer):
                 or any(type(part.get(flag)) is not bool for flag in FLAGS)):
             raise ValueError("invalid judgment fields or part ID")
         prediction = expected[part["id"]]
-        substantive = prediction["status"] in SUBSTANTIVE
+        substantive = is_substantive(prediction)
         covered = part["covered"] and substantive
         checked[part["id"]] = dict(id=part["id"], covered=covered,
                                    correct=part["correct"] and covered,
                                    citations_support=part["citations_support"] and substantive
-                                   and bool(prediction["citations"]))
+                                   and bool(prediction["citations"]) and part["id"] not in conflicts)
     if checked.keys() != expected.keys():
         raise ValueError("missing part judgments")
     parts = [checked[key] for key in sorted(checked)]
@@ -103,7 +126,8 @@ def summarize(answers, judgments):
         q["has_invalid_part"] += any(p["status"] == "invalid_model_output" for p in answer["parts"])
         for part in answer["parts"]:
             parts["total"] += 1
-            parts["attempted"] += part["status"] in SUBSTANTIVE
+            parts["attempted"] += is_substantive(part)
+            parts["placeholder"] += part["status"] in SUBSTANTIVE and not is_substantive(part)
             parts["invalid"] += part["status"] == "invalid_model_output"
         if grade:
             for part in grade["parts"]:
@@ -121,6 +145,20 @@ def summarize(answers, judgments):
 
 
 async def run(args):
+    expanded, answers, gold = map(by_id, (args.expanded, args.answers, args.gold))
+    if expanded.keys() != answers.keys() or not answers.keys() <= gold.keys():
+        raise ValueError("answer IDs must match the expanded questions and exist in gold")
+    conflicts = {qid: conflicting_parts(expanded[qid], answer) for qid, answer in answers.items()}
+    if args.reuse_judgments:
+        prior = json.loads(args.reuse_judgments.read_text(encoding="utf-8"))
+        prior_rows = {q["id"]: q for q in prior["per_question"]}
+        if not prior_rows.keys() <= answers.keys():
+            raise ValueError("reused judgments contain unknown question IDs")
+        judged = {qid: validate_judgment(dump(row), answers[qid], conflicts[qid])
+                  for qid, row in prior_rows.items()}
+        failed = prior.get("judge_failures", {})
+        report(args, answers, judged, failed, conflicts, prior.get("judge_model"), reused=True)
+        return
     from dotenv import load_dotenv
     from openai import AsyncOpenAI
 
@@ -130,15 +168,12 @@ async def run(args):
     key = os.getenv("CHART_JUDGE_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
     if not model or not host or not key:
         raise ValueError("configure the vision judge model, endpoint and API key")
-    expanded, answers, gold = map(by_id, (args.expanded, args.answers, args.gold))
-    if expanded.keys() != answers.keys() or not answers.keys() <= gold.keys():
-        raise ValueError("answer IDs must match the expanded questions and exist in gold")
     judged, failed = {}, {}
     async with AsyncOpenAI(api_key=key, base_url=host, timeout=180.0) as client:
         for qid, answer in answers.items():
             charts = evidenced_charts(expanded[qid], args.image_root)
             messages = judge_messages(expanded[qid], answer, gold[qid], charts)
-            if all(p["status"] not in SUBSTANTIVE for p in answer["parts"]):
+            if not any(is_substantive(p) for p in answer["parts"]):
                 judged[qid] = dict(id=qid, question_correct=False, parts=[
                     dict(id=p["id"], covered=False, correct=False, citations_support=False)
                     for p in answer["parts"]
@@ -150,23 +185,32 @@ async def run(args):
                 )
                 raw = (response.choices[0].message.content or "") if response.choices else ""
                 try:
-                    judged[qid] = validate_judgment(raw, answer)
+                    judged[qid] = validate_judgment(raw, answer, conflicts[qid])
                     failed.pop(qid, None)
                     break
                 except ValueError as exc:
                     failed[qid] = dict(error=str(exc), raw=raw[:1600])
-    report = summarize(list(answers.values()), judged)
-    report.update(judge_model=model, per_question=list(judged.values()), judge_failures=failed,
-                  rates_are_lower_bounds=bool(failed))
+    report(args, answers, judged, failed, conflicts, model, reused=False)
+
+
+def report(args, answers, judged, failed, conflicts, model, *, reused):
+    result = summarize(list(answers.values()), judged)
+    result.update(judge_model=model, per_question=list(judged.values()), judge_failures=failed,
+                  numeric_conflicts={key: sorted(ids) for key, ids in conflicts.items() if ids},
+                  reused_judgments=reused, rates_are_lower_bounds=bool(failed))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write(args.output, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    print(dump({k: v for k, v in report.items() if k not in ("per_question", "judge_failures")}))
+    write(args.output, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    print(dump({k: v for k, v in result.items() if k not in (
+        "per_question", "judge_failures", "numeric_conflicts",
+    )}))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("expanded", "answers", "gold", "image-root", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--reuse-judgments", type=Path,
+                        help="Apply deterministic checks to existing judgments without a new model call")
     asyncio.run(run(parser.parse_args()))
 
 

@@ -10,6 +10,7 @@ from raganything_chart import image_payload
 from raganything_chart.response_json import decode
 from raganything_chart.subquestions import split_question
 from reproduce.chart_align import read_jsonl
+from reproduce.chart_answer_validation import evidence_value, has_content, is_substantive, numeric_consistency
 from reproduce.chart_pipeline import dump, write
 
 INSTRUCTIONS = """Answer only the numbered target subquestion in the question's language.
@@ -22,6 +23,8 @@ partial if some are supported, or insufficient if none are supported.
 citations is an array of supplied chart labels (C1 etc.) or assertion labels (C1.E1 etc.).
 An assertion label asserts that the named extracted assertion supports the answer.
 Use the chart label alone if you read a different value or point from its original image.
+If using original images to verify numeric claims outside the assertions, use chart
+labels alone for all citations. Do not cite an assertion for a different value.
 Use an empty array only for insufficient evidence. Include citations for every factual claim."""
 
 
@@ -79,7 +82,7 @@ def parse_answer(raw, charts):
     if isinstance(citations, str) and citations in charts:
         citations = [citations]
     if (status not in ("supported", "partial", "insufficient")
-            or (status != "insufficient" and (not isinstance(answer, str) or not answer.strip()))
+            or (status != "insufficient" and not has_content(answer))
             or (status == "insufficient" and answer is not None and not isinstance(answer, str))
             or not isinstance(citations, list)
             or any(not isinstance(c, str) or c not in charts for c in citations)
@@ -106,21 +109,30 @@ def part_messages(question, part, charts):
         full_question=question, target=part["text"], target_id=part["id"],
         target_years=part.get("slots", {}).get("time", []),
     )))]
+    def score(item):
+        scores = item.get("subquestion_scores", {})
+        return scores.get(str(part["id"]), scores.get(part["id"], 0))
+
     refs = {}
-    ranked = sorted(charts, key=lambda pair: -max(
-        (max(item.get("subquestion_scores", {}).get(key, 0) for key in (part["id"], str(part["id"])))
-         for item in pair[0]["evidence"]), default=0,
-    ))
-    for number, (candidate, image) in enumerate(ranked, 1):
+    matches = []
+    for candidate, image in charts:
+        passing = sorted((e for e in candidate["evidence"] if score(e) > 0), key=score, reverse=True)
+        if passing:
+            matches.append((candidate, image, passing))
+    ranked = sorted(matches, key=lambda pair: -score(pair[2][0]))
+    if not ranked:
+        # Weak or missing matching metadata must not license citation of a wrong assertion.
+        ranked = [(candidate, image, []) for candidate, image in charts]
+    for number, (candidate, image, evidence) in enumerate(ranked, 1):
         chart = candidate["chart_id"]
         label = f"C{number}"
         refs[label] = dict(chart_id=chart)
         refs[chart] = refs[label]
         snippets = []
-        for i, item in enumerate(candidate["evidence"], 1):
+        for i, item in enumerate(evidence, 1):
             source = item["source"]
             reference = f"{label}.E{i}"
-            refs[reference] = dict(chart_id=chart, obs_id=source["obs_id"])
+            refs[reference] = dict(chart_id=chart, obs_id=source["obs_id"], value=evidence_value(item))
             snippets.append(dict(ref=reference, text=source["assertion"],
                                  review_flags=item.get("review_flags", [])))
         content.extend([dict(type="text", text=dump(dict(ref=label, chart_id=chart, assertions=snippets))),
@@ -139,24 +151,32 @@ async def generate_question(row, charts, complete):
                 raw = await complete(messages, budget)
                 try:
                     result = parse_answer(raw, refs)
+                    values = [refs[ref]["value"] for ref in result["citations"] if "obs_id" in refs[ref]]
+                    if not numeric_consistency(result["answer"], values):
+                        raise ValueError("answer numeric claim conflicts with cited observations")
                     break
                 except ValueError as exc:
                     logs.append(dict(error=str(exc), raw=raw[:1600]))
                     messages = [messages[0], dict(role="user", content=[
                         *messages[1]["content"], dict(type="text", text=(
-                            "The previous output did not validate. Try again. Return only JSON with "
+                            f"The previous output did not validate ({exc}). Try again. Return only JSON with "
                             'answer, status, citations. Cite exact labels such as "C1". '
                             'If unsupported, use status "insufficient" and citations [].'
                         )),
                     ])]
             else:
                 result = dict(answer=None, status="invalid_model_output", citations=[])
-        citations = [refs[ref] for ref in result.pop("citations")]
+        citations = [{k: v for k, v in refs[ref].items() if k != "value"}
+                     for ref in result.pop("citations")]
         if citations:
             citations = list({(c["chart_id"], c.get("obs_id")): c for c in citations}.values())
         parts.append(dict(id=part["id"], question=part["text"], **result,
-                          citations=citations, validation_errors=logs))
-    substantive = [p for p in parts if p["status"] in ("supported", "partial")]
+                          citations=citations, validation_errors=logs,
+                          provided_charts=list(dict.fromkeys(ref["chart_id"] for ref in refs.values())),
+                          provided_observation_ids=list(dict.fromkeys(
+                              ref["obs_id"] for ref in refs.values() if "obs_id" in ref
+                          ))))
+    substantive = [p for p in parts if is_substantive(p)]
     if parts and all(p["status"] == "supported" for p in parts):
         status = "supported"
     elif substantive:

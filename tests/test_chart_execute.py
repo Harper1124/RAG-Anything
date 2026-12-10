@@ -1,0 +1,83 @@
+import asyncio
+import unittest
+
+from reproduce.chart_execute import answer, catalog, execute, resolve
+from reproduce.chart_execute_eval import evaluate, numbers
+
+
+def observation(key, value, period, group="fathers", chart="a"):
+    source = dict(chart_id=chart, image_sha256="sha", obs_id=key, assertion=f"{group} = {value}")
+    return dict(source=source, value=value, qualifiers=period, subject_label="Parents",
+                respondent_groups=[dict(label=group)], metric_label="Employment", review_flags=[])
+
+
+def fixture(*records):
+    index = {"records": {i: dict(row=r) for i, r in enumerate(records)}}
+    row = dict(id="q", question="Fathers?", ranked=[dict(chart_id="a", evidence=[records[0]])],
+               subquestions=[dict(id=1, text="Fathers in July 2021", slots=dict(
+                   metric=[dict(label="Employment")], time=["2021"]))])
+    return row, catalog(index, {})
+
+
+class ExecutionTests(unittest.TestCase):
+    def test_frozen_chart_and_full_pool(self):
+        row, charts = fixture(observation("one", "8%", "Apr 2021"),
+                              observation("two", "4%", "Jul 2021"),
+                              observation("three", "9%", "Jul 2021", "mothers"),
+                              observation("four", "6%", "Jul 2021", chart="b"))
+        part = answer(row, charts)["parts"][0]
+        self.assertEqual(part["answer"], "4%")
+        self.assertEqual(part["citations"], [dict(chart_id="a", obs_id="two")])
+        self.assertEqual(part["provided_observation_ids"], ["two"])
+        charts["a"]["two"]["source"]["image_sha256"] = "different"
+        with self.assertRaises(ValueError):
+            answer(row, charts)
+
+    def test_unknown_period_and_conflict(self):
+        for period in ("", "Jul 2022"):
+            row, charts = fixture(observation("one", "12%", period))
+            self.assertEqual(answer(row, charts)["status"], "insufficient")
+
+    def test_selector_cannot_invent_number(self):
+        row, charts = fixture(observation("one", "8%", "Jul 2021"),
+                              observation("two", "4%", "Jul 2021"))
+
+        async def complete(messages):
+            return '{"ref":"E2","answer":"99%"}'
+
+        result = asyncio.run(resolve(row, answer(row, charts), [], complete))
+        self.assertEqual(result["parts"][0]["answer"], "4%")
+        self.assertEqual(result["parts"][0]["citations"][0]["obs_id"], "two")
+
+    def test_image_only(self):
+        row, charts = fixture(observation("one", "8%", ""))
+
+        async def complete(messages):
+            return '{"answer":"15%","status":"supported","citations":["C1"]}'
+
+        result = asyncio.run(resolve(row, answer(row, charts), [(row["ranked"][0], {})], complete))
+        self.assertEqual(result["parts"][0]["citations"], [dict(chart_id="a")])
+
+    def test_correct_number_wrong_group(self):
+        row, charts = fixture(observation("one", "8%", "Jul 2021"),
+                              observation("two", "8%", "Jul 2021", "mothers"))
+        result = answer(row, charts)
+        p = result["parts"][0]
+        p["provided_observation_ids"].append("two")
+        p["citations"][0]["obs_id"] = "two"
+        gold = dict(question=row["question"], note="", parts=[
+            dict(id=1, question=p["question"], expected="8", observations=["one"], images=["a"])])
+        grade = evaluate(row, result, gold, charts, False)["parts"][0]
+        self.assertTrue(grade["correct"])
+        self.assertFalse(grade["supported"])
+        p["citations"][0]["chart_id"] = "outside"
+        with self.assertRaises(ValueError):
+            evaluate(row, result, gold, charts, False)
+
+    def test_arithmetic_and_placeholders(self):
+        pair = [{"value": "12.1%"}, {"value": "12%"}]
+        self.assertEqual(execute("difference", pair), "0.1 percentage points")
+        self.assertEqual(execute("compare", pair), "higher")
+        self.assertEqual(numbers("partial"), ())
+        self.assertEqual(numbers("4%, 56%"), (4, 56))
+        self.assertEqual(numbers("4 percentage points"), ())

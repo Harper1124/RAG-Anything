@@ -72,6 +72,47 @@ python -m reproduce.chart_expand expand \
 python -m json.tool --no-ensure-ascii "$OUT/recall.json"
 ```
 
+## 3.4.1–3.4.2 固定图表，重新定位观测并执行答案
+
+在仓库根目录运行。使用与 expanded 相同版本的完整观测索引，不需要重建图或调用模型。
+
+```bash
+OUT=exp/chart_s3_cross15_subquestions_rag
+IDX=exp/chart_s3_reviewed_rag/seed_index.json
+python -m reproduce.chart_execute --expanded "$OUT/expanded.jsonl" \
+  --index "$IDX" --output "$OUT/answers_execute.jsonl"
+python -m reproduce.chart_execute_eval --expanded "$OUT/expanded.jsonl" \
+  --index "$IDX" --baseline "$OUT/answers_filtered.jsonl" \
+  --answers "$OUT/answers_execute.jsonl" --output "$OUT/comparison_execute.json"
+```
+
+可选的模型实验在生成命令增加 `--visual-fallback data/chart-mrag-00001-00003/images`，
+将生成文件和比较文件分别改名为 `answers_visual.jsonl` 和 `comparison_visual.json`。
+该模式沿用 VISION_MODEL、LLM_BINDING_HOST、LLM_BINDING_API_KEY。对有歧义的候选尝试选编号，
+对缺失、部分命中或需要视觉核验的观测允许仅引用原图。模型核验失败保留已有结构化结果。
+
+生成器只读取每题 ranked 内图表的观测，核对已有断言和图片哈希。图表上下文人工补充了
+01_01 的百分号，以及 01_01、01_02、02_06、02_08 的调查期。点级时间优先。
+没有指定时间时优先最近年份，同分沿用原图表顺序。歧义未解时允许拒答。
+每个回答保留目标条件、各类别前五条候选、实际引用和输入文件 SHA-256。
+当前自动执行覆盖直接查值、多类别查值和拆成三个片段的变化比较。差值函数需要显式给定操作数。
+
+### 15 题离线评估口径
+
+`chart_cross15_targets.json` 仅供评估，按原题参考答案和原图人工整理。
+不得将其传给生成器。固定原来的 30 个片段，含两个多值目标和一个比较目标。
+
+- localization_at_1 在 27 个单数值目标中检查第一条候选的完整 obs_id。
+  旧版按实际提供的候选和 subquestion_scores 还原排序。缺失、错年份和无合规证据均计未命中。
+- answer_accuracy 要求整题全部目标数值按顺序匹配或比较结果正确。允许省略百分号。
+  part_accuracy 按片段统计。complete_format 仅检查输出数量或比较格式，不代表语义完整。
+- citation_support 按实质回答计分，核对人工标注的合规断言及读数，或原图白名单和目标数值。
+  部分回答可能有引用支持但未答全。support_all 使用全部片段作分母。
+  该指标是固定标注下的支持率，不执行通用视觉蕴含判断。
+- 00021、00025 第一问和 00006 的参考条件存在冲突，保留原参考数值且不授予争议目标的引用分。
+  00009、00032、00002、00052 沿用标注的分母、时间或分组解释，详见 note。
+  该题集已用于调试，正式泛化结论需使用独立题集。
+
 如果已经运行过上面的服务器实验，可以把旧 `expanded.jsonl` 直接传给 `--seeds`。
 其中的 `seeds` 字段保留了原始 3.2 排名。将 `--out` 指向新目录即可在同一批种子上
 验证子问题重排，无需重新调用向量服务。

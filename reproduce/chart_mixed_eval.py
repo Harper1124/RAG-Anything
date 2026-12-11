@@ -55,7 +55,7 @@ def prepare(args):
     seeds = by_id(args.seeds) if args.seeds else None
     if seeds is not None and seeds.keys() != queries.keys():
         raise ValueError("seed IDs differ from queries_complete IDs")
-    contexts, detail = [], []
+    contexts = []
     for qid, item in queries.items():
         question = item["query"]
         row = gold[qid]
@@ -78,12 +78,22 @@ def prepare(args):
         # Gold is used only for metrics. Retrieval receives question text and corpus.
         context["paragraphs"] = paragraphs(question, corpus, args.text_k)
         contexts.append(context)
+    graph_info = None
+    if args.text_backend == "fusion":
+        from reproduce.chart_text_graph import graph_paragraphs
+
+        graph_info = asyncio.run(graph_paragraphs(args, contexts, index, aliases, corpus, paragraphs))
+    detail = []
+    for context in contexts:
+        qid = context["id"]
+        row = gold[qid]
+        chart_gold, text_gold = set(row["gold_chart_files"]), set(row["text_evidence_ids"])
         chart_hits = chart_gold & {c["chart_id"] for c in context["ranked"]}
         text_hits = text_gold & {p["id"] for p in context["paragraphs"]}
         detail.append(dict(id=qid, scope=row["scope"], chart_hits=sorted(chart_hits),
                            chart_total=len(chart_gold), text_hits=sorted(text_hits), text_total=len(text_gold),
                            complete=chart_hits == chart_gold and text_hits == text_gold))
-    return contexts, detail
+    return contexts, detail, graph_info
 
 
 def groups(rows):
@@ -184,6 +194,11 @@ def error_summary(rows):
         supported_both=metric(sum(bool((r["grade"] or {}).get("claims_supported")
                                        and r["grade"]["chart_supported"] and r["grade"]["text_supported"])
                                   for r in sub), len(sub)),
+        correct_supported_both=metric(sum(bool((r["grade"] or {}).get("full_correct")
+                                               and r["grade"]["claims_supported"]
+                                               and r["grade"]["chart_supported"]
+                                               and r["grade"]["text_supported"])
+                                          for r in sub), len(sub)),
         answer_errors=sum(r["claims"] is None for r in sub),
         judge_errors=sum(bool(r["claims"]) and r["grade"] is None for r in sub),
     ) for scope, sub in groups(rows)}
@@ -197,7 +212,7 @@ async def online(args, rows):
     model, host, key = (os.environ[k] for k in ("VISION_MODEL", "LLM_BINDING_HOST", "LLM_BINDING_API_KEY"))
     judge = os.getenv("CHART_JUDGE_MODEL") or model
     gold = by_id(args.data / "question_evidence.jsonl")
-    results = {"chart_only": [], "chart_and_text": []}
+    results = {"chart_and_text": []} if args.mixed_only else {"chart_only": [], "chart_and_text": []}
     async with (AsyncOpenAI(api_key=key, base_url=host, timeout=180) as client,
                 AsyncOpenAI(api_key=os.getenv("CHART_JUDGE_API_KEY") or key,
                             base_url=os.getenv("CHART_JUDGE_HOST") or host, timeout=180) as judge_client):
@@ -221,7 +236,13 @@ async def online(args, rows):
                     if grade:
                         grade["chart_supported"] &= any("chart_id" in ref for ref in used.values())
                         grade["text_supported"] &= any("paragraph_id" in ref for ref in used.values())
+                chart_sources = {c["chart_id"]: [e["source"] for e in c["evidence"]] for c in row["ranked"]}
+                for evidence in row.get("located_observations", []):
+                    chart_sources[evidence["chart_id"]].append(evidence)
+                cited_chart_sources = {ref["chart_id"]: chart_sources[ref["chart_id"]]
+                                       for ref in used.values() if "chart_id" in ref}
                 output.append(dict(id=qid, scope=gold[qid]["scope"], claims=claims, citations=used,
+                                   chart_sources=cited_chart_sources,
                                    grade=grade, errors=errors, judge_errors=judge_errors))
                 write(args.out / f"{variant}.jsonl", "".join(dump(r) + "\n" for r in output))
     return dict(model=model, judge=judge, variants={k: error_summary(v) for k, v in results.items()},
@@ -230,30 +251,93 @@ async def online(args, rows):
                                and bool((b["grade"] or {}).get("full_correct")) for a, b in pairs),
                     lost=sum(bool((a["grade"] or {}).get("full_correct"))
                              and not bool((b["grade"] or {}).get("full_correct")) for a, b in pairs))
-                    for scope in ("charts_only", "charts_and_text")
+                    for scope in (() if args.mixed_only else ("charts_only", "charts_and_text"))
                     for pairs in [[(a, b) for a, b in zip(*results.values(), strict=True) if a["scope"] == scope]]})
+
+
+def compare_runs(baseline, current):
+    def load(run, filename):
+        return json.loads((run / filename).read_text(encoding="utf-8"))
+
+    left, right = (by_id(run / "contexts.jsonl") for run in (baseline, current))
+    if left.keys() != right.keys() or any(
+        {k: v for k, v in row.items() if k != "paragraphs"}
+        != {k: v for k, v in right[qid].items() if k != "paragraphs"}
+        for qid, row in left.items()
+    ):
+        raise ValueError("paired runs must use identical questions and chart candidates")
+    reports = [load(run, "retrieval_metrics.json") for run in (baseline, current)]
+    if ([r["text_backend"] for r in reports] != ["bm25", "fusion"]
+            or reports[0]["text_k"] != reports[1]["text_k"]):
+        raise ValueError("expected BM25 and fusion with the same paragraph budget")
+    answers = [load(run, "answer_metrics.json") for run in (baseline, current)]
+    for run, report in zip((baseline, current), answers, strict=True):
+        if report["contexts_sha256"] != hashlib.sha256((run / "contexts.jsonl").read_bytes()).hexdigest():
+            raise ValueError(f"answer/context checksum mismatch in {run}")
+    if any(answers[0][key] != answers[1][key] for key in ("model", "judge")):
+        raise ValueError("paired runs must use the same answer and judge models")
+    ranked = [{r["id"]: r for r in report["per_question"]} for report in reports]
+    predictions = [by_id(run / "chart_and_text.jsonl") for run in (baseline, current)]
+    if any(rows.keys() != left.keys() for rows in [*ranked, *predictions]):
+        raise ValueError("incomplete paired results")
+    pairs, metrics = [], {}
+    for qid in left:
+        if len({ranked[0][qid]["scope"], ranked[1][qid]["scope"],
+                predictions[0][qid]["scope"], predictions[1][qid]["scope"]}) != 1:
+            raise ValueError(f"paired scope mismatch: {qid}")
+        pairs.append(dict(id=qid, scope=ranked[0][qid]["scope"],
+                          bm25=dict(retrieval=ranked[0][qid], answer=predictions[0][qid]),
+                          fusion=dict(retrieval=ranked[1][qid], answer=predictions[1][qid])))
+    for scope, rows in groups(pairs):
+        scores = {}
+        for method in ("bm25", "fusion"):
+            scored = error_summary([r[method]["answer"] for r in rows])[scope]
+            scores[method] = dict(
+                complete_evidence=metric(sum(r[method]["retrieval"]["complete"] for r in rows), len(rows)),
+                **scored,
+            )
+        scores["change_pp"] = {
+            key: round(100 * (scores["fusion"][key]["rate"] - scores["bm25"][key]["rate"]), 2)
+            for key in ("complete_evidence", "answer_accuracy", "supported_both", "correct_supported_both")
+            if scores["bm25"][key]["rate"] is not None and scores["fusion"][key]["rate"] is not None
+        }
+        metrics[scope] = scores
+    return dict(model=answers[0]["model"], judge=answers[0]["judge"], metrics=metrics, per_question=pairs)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("data", "out"):
-        parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--data", type=Path)
+    parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--index", type=Path, help="required for prepare; stage 3.2 seed_index.json")
     parser.add_argument("--seeds", type=Path, help="optional full-set LightRAG seeds")
     parser.add_argument("--chart-k", type=int, default=3)
     parser.add_argument("--text-k", type=int, default=3)
-    parser.add_argument("stage", choices=("prepare", "answer"))
+    parser.add_argument("--text-backend", choices=("bm25", "fusion"), default="bm25")
+    parser.add_argument("--mixed-only", action="store_true", help="run only chart-and-text generation")
+    parser.add_argument("--baseline", type=Path, help="BM25 run directory for compare")
+    parser.add_argument("stage", choices=("prepare", "answer", "compare"))
     args = parser.parse_args()
+    if args.stage != "compare" and not args.data:
+        parser.error("prepare and answer require --data")
     args.out.mkdir(parents=True, exist_ok=True)
     contexts = args.out / "contexts.jsonl"
     if args.stage == "prepare":
         if not args.index or min(args.chart_k, args.text_k) < 1:
             parser.error("prepare requires --index and positive top-k values")
-        rows, detail = prepare(args)
+        rows, detail, graph_info = prepare(args)
         write(contexts, "".join(dump(r) + "\n" for r in rows))
         metrics = retrieval_summary(detail)
         print(dump(metrics))
-        write(args.out / "retrieval_metrics.json", dump(dict(metrics=metrics, per_question=detail)) + "\n")
+        write(args.out / "retrieval_metrics.json", dump(dict(text_backend=args.text_backend,
+              chart_k=args.chart_k, text_k=args.text_k, graph=graph_info, metrics=metrics,
+              per_question=detail)) + "\n")
+    elif args.stage == "compare":
+        if not args.baseline:
+            parser.error("compare requires --baseline")
+        result = compare_runs(args.baseline, args.out)
+        write(args.out / "comparison_bm25.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        print(dump(result["metrics"]))
     else:
         rows = list(by_id(contexts).values())
         gold = by_id(args.data / "question_evidence.jsonl")

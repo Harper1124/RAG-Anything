@@ -1,0 +1,48 @@
+"""Run inside the pinned main checkout with its original RAG index and query code."""
+import argparse
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from reproduce import chart_mrag, query_mmlongbench_doc
+
+
+async def query(args):
+    plans = json.loads((args.work / "questions.json").read_text(encoding="utf-8"))
+    instructions = {}
+    for row in plans.values():
+        instructions[row["query"]] = (
+            'Return only {"parts":[{"id":1,"answer":"...","citations":[...]}]}. '
+            'Answer each listed part. For percentages use only the values in requested order, '
+            'comma separated. Otherwise give a short phrase. Cite a chart with {"chart_id":'
+            '"chart_XXXXX_XX.png"} using its original filename, or text with {"paragraph_id":'
+            '"paragraph_...","quote":"exact excerpt"}. If insufficient use null and []. Parts: '
+            + json.dumps(row["parts"], ensure_ascii=False)
+        )
+    qa = chart_mrag.questions(args.data)
+    if {k: v["query"] for k,v in qa.items()} != {k: v["query"] for k,v in plans.items()}:
+        raise ValueError("Arrow and evaluation question sets differ")
+    build = query_mmlongbench_doc.build_rag
+
+    async def build_with_format(*params):
+        rag = await build(*params)
+        original = rag.aquery
+
+        async def formatted(question, **options):
+            result = await original(question, user_prompt=instructions[question], **options)
+            return result if isinstance(result, str) and result.strip() else '{"parts":[]}'
+
+        rag.aquery = formatted
+        return rag
+
+    with patch.object(query_mmlongbench_doc, "build_rag", build_with_format):
+        await chart_mrag.run(args)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("data", "work"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.set_defaults(stage="query", mode="mix", seed=42, limit=None)
+    asyncio.run(query(parser.parse_args()))

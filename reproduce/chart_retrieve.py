@@ -86,7 +86,10 @@ def run(args):
         answers = [search(args, index, q, aliases) for q in questions]
     for item, answer in zip(items, answers):
         answer.update(id=item.get("id"), backend=args.backend)
-    output = args.work / "seeds.jsonl"
+    output = getattr(args, "output", None) or args.work / "seeds.jsonl"
+    if output.resolve() in {snapshot.resolve(), args.queries.resolve() if args.queries else None}:
+        raise ValueError("--output must differ from the index and queries")
+    output.parent.mkdir(parents=True, exist_ok=True)
     write(output, "".join(dump(a) + "\n" for a in answers))
     for a in answers:
         print(dump(dict(question=a["question"], slots=a["slots"],
@@ -102,6 +105,7 @@ def main():
     questions = parser.add_mutually_exclusive_group()
     questions.add_argument("--question")
     questions.add_argument("--queries", type=Path, help="JSONL with query and optional id")
+    parser.add_argument("--output", type=Path, help="query output (default: --work/seeds.jsonl)")
     parser.add_argument("--aliases", type=Path, default=Path(__file__).with_name("chart_query_aliases.json"))
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--evidence-k", type=int, default=3)

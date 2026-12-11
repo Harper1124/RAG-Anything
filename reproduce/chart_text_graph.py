@@ -28,10 +28,20 @@ def align(index, aliases, nodes, chunk_map):
         signature = tuple(words(node["id"]))
         exact = labels.get(signature, set())
         keys = {key: "aligned_chart_entity" for key in exact} if len(exact) == 1 else {}
-        if not exact and len(signature) >= 2 and node.get("entity_type", "").casefold() == "person":
+        if not exact and signature and node.get("entity_type", "").casefold() == "person":
             name = " " + " ".join(signature) + " "
             keys = {key: "metric_mentions_person" for key, label in metric_labels.items()
-                    if name in " " + label + " "}
+                    if name in " " + label + " " and (len(signature) >= 2 or
+                        node["id"].casefold() in {a.casefold() for a in aliases.get(
+                            index["nodes"][key]["canonical_label"].casefold(), [])})}
+        # Narrower populations connect to their scoped chart group without merging them.
+        scoped = {"republicans": "republicans and republican leaners",
+                  "democrats": "democrats and democratic leaners",
+                  "jewish israelis": "jews"}
+        group = scoped.get(node["id"].casefold())
+        if group and node.get("entity_type", "").casefold() in {"group", "person_group"}:
+            keys.update({key: "related_respondent_group" for key, item in index["nodes"].items()
+                         if item["kind"] == "respondent_group" and item["canonical_label"].casefold() == group})
         for chunk in sorted(set(node.get("source_id", "").split("<SEP>"))):
             if chunk in chunk_map:
                 for key, relation in sorted(keys.items()):
@@ -140,7 +150,7 @@ async def graph_paragraphs(args, contexts, index, aliases, corpus, lexical):
     host, key = os.environ["LLM_BINDING_HOST"], os.environ["LLM_BINDING_API_KEY"]
     emb_host = os.getenv("EMBEDDING_BINDING_HOST") or host
     emb_key = os.getenv("EMBEDDING_BINDING_API_KEY") or key
-    signature = hashlib.sha256(dump([3, index, corpus, aliases, LLM_MODEL, host, EMBEDDING_MODEL,
+    signature = hashlib.sha256(dump([4, index, corpus, aliases, LLM_MODEL, host, EMBEDDING_MODEL,
                                     EMBEDDING_DIM, emb_host]).encode()).hexdigest()
     path = args.out / "fused_lightrag" / signature
     path.mkdir(parents=True, exist_ok=True)

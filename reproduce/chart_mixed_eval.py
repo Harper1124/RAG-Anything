@@ -151,17 +151,40 @@ text_supported (booleans) and reason (short text)."""
 
 
 def parse_claims(raw, refs):
-    claims = json_object(raw).get("claims")
+    try:
+        obj = json_object(raw)
+    except ValueError:
+        # Accept concatenated identical responses and trailing empty templates.
+        objects = []
+        rest = re.sub(r"(?im)^\s*`{3}(?:json)?\s*$", "", raw).strip()
+        if not rest:
+            raise ValueError("missing answer object")
+        while rest:
+            item, end = json.JSONDecoder().raw_decode(rest)
+            if not isinstance(item, dict) or not isinstance(item.get("claims"), list):
+                raise ValueError("expected a claims object")
+            if item["claims"] and item["claims"] not in objects:
+                objects.append(item["claims"])
+            rest = rest[end:].strip()
+        if len(objects) > 1:
+            raise ValueError("conflicting answer objects")
+        obj = {"claims": objects[0] if objects else []}
+    claims = obj.get("claims")
     if not isinstance(claims, list):
         raise ValueError("expected claims array")
+    normalized = []
     for claim in claims:
-        if not isinstance(claim, dict) or not has_content(claim.get("text")):
+        if not isinstance(claim, dict):
+            raise ValueError("empty or invalid claim")
+        text = claim.get("claim", claim.get("text"))
+        if not has_content(text):
             raise ValueError("empty or invalid claim")
         labels = claim.get("refs")
         if (not isinstance(labels, list) or not labels
                 or any(not isinstance(label, str) or label not in refs for label in labels)):
             raise ValueError("invalid claim reference")
-    return claims
+        normalized.append(dict(text=text, refs=labels))
+    return normalized
 
 
 async def request(client, model, system, content, parse):
@@ -280,6 +303,9 @@ def compare_runs(baseline, current):
     predictions = [by_id(run / "chart_and_text.jsonl") for run in (baseline, current)]
     if any(rows.keys() != left.keys() for rows in [*ranked, *predictions]):
         raise ValueError("incomplete paired results")
+    chart_only = by_id(baseline / "chart_only.jsonl") if "chart_only" in answers[0]["variants"] else None
+    if chart_only is not None and chart_only.keys() != left.keys():
+        raise ValueError("incomplete chart-only control")
     pairs, metrics = [], {}
     for qid in left:
         if len({ranked[0][qid]["scope"], ranked[1][qid]["scope"],
@@ -288,14 +314,22 @@ def compare_runs(baseline, current):
         pairs.append(dict(id=qid, scope=ranked[0][qid]["scope"],
                           bm25=dict(retrieval=ranked[0][qid], answer=predictions[0][qid]),
                           fusion=dict(retrieval=ranked[1][qid], answer=predictions[1][qid])))
+        if chart_only is not None:
+            retrieval = dict(ranked[0][qid], text_hits=[])
+            retrieval["complete"] = (not retrieval["text_total"] and
+                                     len(retrieval["chart_hits"]) == retrieval["chart_total"])
+            pairs[-1]["chart_only"] = dict(retrieval=retrieval, answer=chart_only[qid])
     for scope, rows in groups(pairs):
         scores = {}
-        for method in ("bm25", "fusion"):
+        for method in (("chart_only", "bm25", "fusion") if chart_only is not None else ("bm25", "fusion")):
             scored = error_summary([r[method]["answer"] for r in rows])[scope]
             scores[method] = dict(
                 complete_evidence=metric(sum(r[method]["retrieval"]["complete"] for r in rows), len(rows)),
                 **scored,
             )
+        scores["fusion_selected_graph_paths"] = sum(
+            any(p.get("graph_paths") for p in right[r["id"]]["paragraphs"]) for r in rows
+        )
         scores["change_pp"] = {
             key: round(100 * (scores["fusion"][key]["rate"] - scores["bm25"][key]["rate"]), 2)
             for key in ("complete_evidence", "answer_accuracy", "supported_both", "correct_supported_both")
@@ -303,6 +337,31 @@ def compare_runs(baseline, current):
         }
         metrics[scope] = scores
     return dict(model=answers[0]["model"], judge=answers[0]["judge"], metrics=metrics, per_question=pairs)
+
+
+def replay(run):
+    contexts = by_id(run / "contexts.jsonl")
+    records = []
+    for qid, old in by_id(run / "chart_and_text.jsonl").items():
+        row = contexts[qid]
+        _, refs = context_messages(row, [(c, {}) for c in row["ranked"]], True)
+        claims = old["claims"]
+        status = "original"
+        if claims is not None:
+            claims = parse_claims(dump({"claims": claims}), refs)
+        else:
+            status = "unrecovered"
+            for error in old["errors"]:
+                try:
+                    candidate = parse_claims(error["raw"], refs)
+                except ValueError:
+                    continue
+                if candidate:
+                    claims, status = candidate, "recovered"
+                    break
+        records.append(dict(id=qid, scope=old["scope"], status=status, claims=claims))
+    write(run / "parser_replay.jsonl", "".join(dump(r) + "\n" for r in records))
+    print(dump(dict(Counter(r["status"] for r in records))))
 
 
 def main():
@@ -316,13 +375,15 @@ def main():
     parser.add_argument("--text-backend", choices=("bm25", "fusion"), default="bm25")
     parser.add_argument("--mixed-only", action="store_true", help="run only chart-and-text generation")
     parser.add_argument("--baseline", type=Path, help="BM25 run directory for compare")
-    parser.add_argument("stage", choices=("prepare", "answer", "compare"))
+    parser.add_argument("stage", choices=("prepare", "answer", "compare", "replay"))
     args = parser.parse_args()
-    if args.stage != "compare" and not args.data:
+    if args.stage in {"prepare", "answer"} and not args.data:
         parser.error("prepare and answer require --data")
     args.out.mkdir(parents=True, exist_ok=True)
     contexts = args.out / "contexts.jsonl"
-    if args.stage == "prepare":
+    if args.stage == "replay":
+        replay(args.out)
+    elif args.stage == "prepare":
         if not args.index or min(args.chart_k, args.text_k) < 1:
             parser.error("prepare requires --index and positive top-k values")
         rows, detail, graph_info = prepare(args)

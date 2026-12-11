@@ -187,17 +187,28 @@ def parse_claims(raw, refs):
     return normalized
 
 
-async def request(client, model, system, content, parse):
+async def request(client, model, system, content, parse, *, on_attempt=None):
     errors = []
-    for budget in (900, 1600):
-        reply = await client.chat.completions.create(
-            model=model, messages=[dict(role="system", content=system),
-                                   dict(role="user", content=content)], max_tokens=budget, temperature=0)
+    for attempt, budget in enumerate((900, 1600), 1):
+        try:
+            reply = await client.chat.completions.create(
+                model=model, messages=[dict(role="system", content=system),
+                                       dict(role="user", content=content)], max_tokens=budget, temperature=0)
+        except Exception as exc:
+            if on_attempt is not None:
+                on_attempt(attempt, None, "", "request_error", type(exc).__name__)
+            raise
         raw = reply.choices[0].message.content or "" if reply.choices else ""
         try:
-            return parse(raw), errors
+            value = parse(raw)
         except ValueError as exc:
             errors.append(dict(error=str(exc), raw=raw[:1600]))
+            if on_attempt is not None:
+                on_attempt(attempt, reply, raw, "validation_error", str(exc))
+            continue
+        if on_attempt is not None:
+            on_attempt(attempt, reply, raw, "abstained" if value is None else "answered", None)
+        return value, errors
     return None, errors
 
 

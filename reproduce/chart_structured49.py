@@ -46,6 +46,9 @@ percentages, comma-separated in requested order; for comparisons give the two va
 in the order requested or described. Otherwise give a short phrase. Each citation
 must contain paragraph_id and quote, an exact supporting excerpt from that paragraph.
 Return {"answer":null,"citations":[]} if the supplied passages are insufficient."""
+DIAGNOSTIC_PROMPT = """
+For diagnostic logging, when answer is null, add "abstention_reason" with a short
+description of the missing or mismatched evidence."""
 
 
 def text_plan(row, scope):
@@ -219,11 +222,35 @@ def grade_part(row, part, expected, modality, gold, charts):
                 errors=part.get("validation_errors", []), answer_fields=part.get("answer_fields"))
 
 
-async def complete_text(client, model, row, question, candidates):
+async def complete_text(client, model, row, question, candidates, *, arm=None, request_log=None):
     payload = dict(question=row["question"], subquestion=question,
                    paragraphs=[dict(id=p["id"], text=p["text"]) for p in candidates])
     paragraphs = {p["id"]: p["text"] for p in candidates}
-    return await request(client, model, PROMPT, dump(payload), lambda raw: parse_text(raw, paragraphs))
+    if request_log is None:
+        return await request(client, model, PROMPT, dump(payload), lambda raw: parse_text(raw, paragraphs))
+
+    def record(attempt, reply, raw, outcome, error):
+        choice = reply.choices[0] if reply is not None and reply.choices else None
+        reason = None
+        if outcome in ("abstained", "validation_error"):
+            try:
+                obj = json_object(raw)
+            except ValueError:
+                obj = {}
+            if "answer" in obj and obj["answer"] is None:
+                reported = obj.get("abstention_reason")
+                if isinstance(reported, str) and reported.strip():
+                    reason = reported.strip()
+        entry = dict(question_id=row["id"], subquestion=question, arm=arm, attempt=attempt,
+                     paragraph_ids=list(paragraphs), outcome=outcome, error=error,
+                     finish_reason=choice.finish_reason if choice is not None else None,
+                     abstention_reason=reason,
+                     raw_response=reply.model_dump(mode="json") if reply is not None else None)
+        request_log.write(dump(entry) + "\n")
+        request_log.flush()
+
+    return await request(client, model, PROMPT + DIAGNOSTIC_PROMPT, dump(payload),
+                         lambda raw: parse_text(raw, paragraphs), on_attempt=record)
 
 
 def replay_text(old, question, candidates):
@@ -242,7 +269,8 @@ def replay_text(old, question, candidates):
     return None, errors
 
 
-async def run_text(rows, chart_results, other, gold, charts, cross, model, client, replay=None):
+async def run_text(rows, chart_results, other, gold, charts, cross, model, client, replay=None,
+                   *, request_log=None):
     results = {name: [] for name in ("chart_only", "bm25", "fusion")}
     for row, result in zip(rows, chart_results, strict=True):
         qid = row["id"]
@@ -266,7 +294,9 @@ async def run_text(rows, chart_results, other, gold, charts, cross, model, clien
                             old = next(p for p in replay[arm][qid]["parts"] if p["id"] == pid)
                             value, errors = replay_text(old, question, context["paragraphs"])
                         else:
-                            value, errors = await complete_text(client, model, row, question, context["paragraphs"])
+                            value, errors = await complete_text(
+                                client, model, row, question, context["paragraphs"],
+                                arm=arm, request_log=request_log)
                         if value:
                             part.update(value)
                         part["validation_errors"] = errors
@@ -321,7 +351,7 @@ def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-async def run(args, bm25, fusion, charts, cross, gold):
+async def run(args, bm25, fusion, charts, cross, gold, *, request_log=None):
     rows = list(bm25.values())
     results = [mixed_chart_answer(row, charts) if gold[row["id"]]["scope"] == "charts_and_text"
                else answer(row, charts) for row in rows]
@@ -360,7 +390,8 @@ async def run(args, bm25, fusion, charts, cross, gold):
     model = os.environ["VISION_MODEL"]
     async with AsyncOpenAI(api_key=os.environ["LLM_BINDING_API_KEY"],
                            base_url=os.environ["LLM_BINDING_HOST"], timeout=180) as client:
-        return await run_text(rows, results, fusion, gold, charts, cross, model, client)
+        return await run_text(rows, results, fusion, gold, charts, cross, model, client,
+                              request_log=request_log)
 
 
 def main():
@@ -373,11 +404,19 @@ def main():
     parser.add_argument("--visual-fallback", action="store_true", help="run original chart model fallback once for all arms")
     parser.add_argument("--cross-replay", type=Path, help="reuse archived live chart outputs for the original 15 IDs")
     parser.add_argument("--cross-expanded", type=Path, help="original expanded.jsonl for replay integrity")
+    parser.add_argument("--text-request-log", type=Path,
+                        help="write live text request diagnostics to a new JSONL file")
     args = parser.parse_args()
     if bool(args.cross_replay) != bool(args.cross_expanded):
         parser.error("supply both replay inputs")
     if args.offline and args.visual_fallback:
         parser.error("visual fallback requires the server model")
+    if args.text_request_log is not None:
+        if args.offline or args.text_replay:
+            parser.error("--text-request-log requires live text requests")
+        report_paths = (args.out, args.out.with_suffix(args.out.suffix + ".tmp"))
+        if args.text_request_log.resolve() in {path.resolve() for path in report_paths}:
+            parser.error("--text-request-log must differ from the report and its temporary file")
     bm25, fusion = (by_id(path / "contexts.jsonl") for path in (args.bm25, args.fusion))
     gold = by_id(args.data / "question_evidence.jsonl")
     queries = by_id(args.data / "queries_complete.jsonl")
@@ -395,7 +434,12 @@ def main():
     root = Path(__file__).parent
     charts = catalog(load_json(args.index), load_json(root / "chart_simple_v3_context.json"))
     cross = load_json(root / "chart_cross15_targets.json")
-    results = asyncio.run(run(args, bm25, fusion, charts, cross, gold))
+    if args.text_request_log is None:
+        results = asyncio.run(run(args, bm25, fusion, charts, cross, gold))
+    else:
+        args.text_request_log.parent.mkdir(parents=True, exist_ok=True)
+        with args.text_request_log.open("x", encoding="utf-8") as request_log:
+            results = asyncio.run(run(args, bm25, fusion, charts, cross, gold, request_log=request_log))
     metrics, fills = evaluate_run(results, bm25, fusion, gold)
     report = dict(mode="text_log_replay" if args.text_replay else "chart_execution_only" if args.offline else "live_text",
                   chart_visual_fallback=args.visual_fallback,

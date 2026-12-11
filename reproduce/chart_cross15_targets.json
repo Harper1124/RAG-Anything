@@ -1,0 +1,414 @@
+{
+  "intra_document_chart_only_00017": {
+    "question": "Among suburbanites, what share of Democratic-leaning or Democratic-leaning Americans want to live in neighborhoods where homes are larger and farther apart? And what share of the population overall in the July 2021 survey had this preference?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "Among suburbanites, what share of Democratic-leaning or Democratic-leaning Americans want to live in neighborhoods where homes are larger and farther apart",
+        "expected": "44",
+        "observations": [
+          "50da7f629b3e571ed1d468338b77590f322baad10bcd45ee6b753853c7fb6059"
+        ],
+        "images": [
+          "chart_00002_08.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "And what share of the population overall in the July 2021 survey had this preference",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00004": {
+    "question": "In 1989, what percentage of fathers who were not employed for work did not work because they could not find a job? What percentage of fathers overall were not employed for work that year?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In 1989, what percentage of fathers who were not employed for work did not work because they could not find a job",
+        "expected": "15",
+        "observations": [],
+        "images": [
+          "chart_00003_02.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "What percentage of fathers overall were not employed for work that year",
+        "expected": "4",
+        "observations": [
+          "efd8b4c5a5a32679037ccdf5b3c7795261a3892026be3aeec23cd08936f31736"
+        ],
+        "images": [
+          "chart_00003_01.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00027": {
+    "question": "What proportion of fathers were employed without pay in 2000? In contrast, what proportion of mothers who choose not to work in 2021 are doing so because they are in school?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "What proportion of fathers were employed without pay in 2000",
+        "expected": "5",
+        "observations": [
+          "982e460bce5f9e0d84633c9322797c5d7f9299fe1beb2d794f1247f9c671c601"
+        ],
+        "images": [
+          "chart_00003_01.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "In contrast, what proportion of mothers who choose not to work in 2021 are doing so because they are in school",
+        "expected": "4",
+        "observations": [],
+        "images": [
+          "chart_00003_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00021": {
+    "question": "In Israel, among people who believe that the conflict between the political left and right is very intense, what percentage have different degrees of favorable views of Prime Minister Netanyahu?",
+    "note": "No joint distribution. Reference substitutes Haredi/Dati.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In Israel, among people who believe that the conflict between the political left and right is very intense, what percentage have different degrees of favorable views of Prime Minister Netanyahu",
+        "expected": "60,34",
+        "observations": [],
+        "images": []
+      }
+    ]
+  },
+  "intra_document_chart_only_00010": {
+    "question": "What percentage of non-working mothers were not receiving pay in 2010? And what percentage of the same group were not working due to retirement in 2021?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "What percentage of non-working mothers were not receiving pay in 2010",
+        "expected": "29",
+        "observations": [
+          "4d5598bf881cf0d8a5a7eb13c7d95184b89d9f3f44856088ad76f964b4e8440b"
+        ],
+        "images": [
+          "chart_00003_01.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "And what percentage of the same group were not working due to retirement in 2021",
+        "expected": "3",
+        "observations": [
+          "e5b040be725a442b0de45c46a5d35257e2d797cd1a3347e11ae3fdcae9bb0a29"
+        ],
+        "images": [
+          "chart_00003_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00025": {
+    "question": "In July 2021, what percentage of suburban residents who preferred communities with larger homes and farther distances were Republican or Republican-leaning? In comparison, what percentage of Americans nationwide had the same preference during the same period?",
+    "note": "69% is from 2023, not July 2021.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In July 2021, what percentage of suburban residents who preferred communities with larger homes and farther distances were Republican or Republican-leaning",
+        "expected": "69",
+        "observations": [],
+        "images": []
+      },
+      {
+        "id": 2,
+        "question": "In comparison, what percentage of Americans nationwide had the same preference during the same period",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00047": {
+    "question": "According to the survey, what percentage of Hispanics prefer to live in neighborhoods where homes are larger and farther apart? In July 2021, what percentage of Americans overall preferred similar neighborhoods?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "According to the survey, what percentage of Hispanics prefer to live in neighborhoods where homes are larger and farther apart",
+        "expected": "51",
+        "observations": [
+          "363ca3cf2571f0ccf2e0568b57d0245b4bb372e38ba48062648c067ba851a15e",
+          "1cce5ac6fbca1126973c28322b6dbdefa435dfcc8e327f694afeb0f0e3fcc2bc"
+        ],
+        "images": [
+          "chart_00002_02.png",
+          "chart_00002_06.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "In July 2021, what percentage of Americans overall preferred similar neighborhoods",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00052": {
+    "question": "In 1989, what percentage of fathers who were not working for pay said they were not working because they were caring for a family or were physically unable to work? Among this group, what percentage of stay-at-home fathers had a high school degree or less?",
+    "note": "Reference specifies other reasons.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In 1989, what percentage of fathers who were not working for pay said they were not working because they were caring for a family or were physically unable to work",
+        "expected": "4,56",
+        "observations": [
+          "87ee3246417aa99369677f4dfaf808799a37806e918cab18bc89ebefa82c3867"
+        ],
+        "images": [
+          "chart_00003_02.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "Among this group, what percentage of stay-at-home fathers had a high school degree or less",
+        "expected": "53",
+        "observations": [
+          "807ccb7edfad359164a5f4ae80ac56eeb1285ac679648c25498ea85d1a364f1d"
+        ],
+        "images": [
+          "chart_00003_03.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00083": {
+    "question": "As of April 2023, how many white adults would prefer neighborhoods with larger, more spread-out homes but farther away from schools, stores, and restaurants? And does this change among these adults compared to U.S. adults overall in July 2021?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "As of April 2023, how many white adults would prefer neighborhoods with larger, more spread-out homes but farther away from schools, stores, and restaurants",
+        "expected": "60",
+        "observations": [
+          "c6ac8442afc8e94ce3de0037af9db0ce23be328613dad975b6b5aa4d3c496a9b",
+          "3535cd416a8e1115bcaa369576c2dd142ac1833a8e7d61e3fb14cbc3eb74c58b"
+        ],
+        "images": [
+          "chart_00002_02.png",
+          "chart_00002_06.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "And does this change among these adults",
+        "expected": "equal",
+        "observations": [],
+        "images": []
+      },
+      {
+        "id": 3,
+        "question": "compared to U.S. adults overall in July 2021",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00005": {
+    "question": "Among Israeli Arabs, what percentage have a very favorable opinion of Prime Minister Benjamin Netanyahu? In comparison, how do Israelis feel about the intensity of the conflict between Arab Israelis and Jewish Israelis?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "Among Israeli Arabs, what percentage have a very favorable opinion of Prime Minister Benjamin Netanyahu",
+        "expected": "2",
+        "observations": [
+          "6a8635a57968427a935fbb3aacff990bfc6f812af6df41fb10b7b212f3a2b384"
+        ],
+        "images": [
+          "chart_00001_01.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "In comparison, how do Israelis feel about the intensity of the conflict between Arab Israelis and Jewish Israelis",
+        "expected": "46",
+        "observations": [
+          "d56f14356e1aa34a670829f741ae82930e184d3717f8b0cdd540c46e0ff6d22f"
+        ],
+        "images": [
+          "chart_00001_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00002": {
+    "question": "Among those fathers who did not work for a salary in 1989, what percentage did they not work because they were at home taking care of the family? Among them, what percentage of stay-at-home fathers had some college education?",
+    "note": "Reference specifies other reasons.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "Among those fathers who did not work for a salary in 1989, what percentage did they not work because they were at home taking care of the family",
+        "expected": "4",
+        "observations": [],
+        "images": [
+          "chart_00003_02.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "Among them, what percentage of stay-at-home fathers had some college education",
+        "expected": "26",
+        "observations": [
+          "93c22ff15fd573c4d94d6617423b8152d7b95f7a1c6b34fd2f2c5cff606516cf"
+        ],
+        "images": [
+          "chart_00003_03.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00054": {
+    "question": "In September 2019, what percentage of Americans chose to live in neighborhoods with small, densely packed houses, compared to the percentage of Democrats/Democrat-leaning Americans who chose to live in neighborhoods with large, spread-out houses during the same period?",
+    "note": "",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In September 2019, what percentage of Americans chose to live in neighborhoods with small, densely packed houses",
+        "expected": "47",
+        "observations": [
+          "1c9f6ea3152a166c45fc09498a4e9df10466e5cfba36e8f44974b49c52342981"
+        ],
+        "images": [
+          "chart_00002_01.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "compared to the percentage of Democrats/Democrat-leaning Americans who chose to live in neighborhoods with large, spread-out houses during the same period",
+        "expected": "42",
+        "observations": [
+          "19264873704702e924df3742795ccece3361a450c53a7a8b7b0f829c1689d564"
+        ],
+        "images": [
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00006": {
+    "question": "What percentage of Israelis have a somewhat favorable opinion of Prime Minister Benjamin Netanyahu? And among those, what percentage believe that the conflict between Arab Israelis and Jewish Israelis is strong?",
+    "note": "Reference uses Jews instead of total and an unsupported conditional.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "What percentage of Israelis have a somewhat favorable opinion of Prime Minister Benjamin Netanyahu",
+        "expected": "21",
+        "observations": [],
+        "images": []
+      },
+      {
+        "id": 2,
+        "question": "And among those, what percentage believe that the conflict between Arab Israelis and Jewish Israelis is strong",
+        "expected": "46",
+        "observations": [],
+        "images": []
+      }
+    ]
+  },
+  "intra_document_chart_only_00009": {
+    "question": "In July 2021, what percentage of Americans who wanted to live in a neighborhood with larger homes and more amenities were Republican or Republican-leaning? What percentage of Americans overall held this residential preference?",
+    "note": "Reference interprets party as denominator.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In July 2021, what percentage of Americans who wanted to live in a neighborhood with larger homes and more amenities were Republican or Republican-leaning",
+        "expected": "73",
+        "observations": [
+          "7827a12aca7428b17d963f66c03a2a644f4e08def1ee31ce2d483e1b8cc711ee"
+        ],
+        "images": [
+          "chart_00002_02.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "What percentage of Americans overall held this residential preference",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      }
+    ]
+  },
+  "intra_document_chart_only_00032": {
+    "question": "In July 2021, what percentage of Americans said they prefer to live in neighborhoods where homes are larger and farther apart, and what percentage specifically for those with some college education?",
+    "note": "Second reference uses 2023, time scope ambiguous.",
+    "parts": [
+      {
+        "id": 1,
+        "question": "In July 2021, what percentage of Americans said they prefer to live in neighborhoods where homes are larger and farther apart",
+        "expected": "60",
+        "observations": [
+          "dfaff032f94c90001a2b30582d5a32086014f21ee6df91d4ae8b68c73f6e3517",
+          "69d4660b406f7a1350a3ebf5723fe089d695152ec75221920f9d9fbb5a4fd35b"
+        ],
+        "images": [
+          "chart_00002_01.png",
+          "chart_00002_02.png"
+        ]
+      },
+      {
+        "id": 2,
+        "question": "and what percentage specifically for those with some college education",
+        "expected": "62",
+        "observations": [
+          "7a909107e8604a412350728345a89c5c5a5be1175a9c4b0b305e86ef2e6cddec",
+          "083fb61d52704a6611d61c1a86a938564ab9dbf64737dab2e9833eeecbd4db1d"
+        ],
+        "images": [
+          "chart_00002_02.png",
+          "chart_00002_06.png"
+        ]
+      }
+    ]
+  }
+}

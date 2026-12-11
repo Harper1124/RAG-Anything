@@ -14,8 +14,9 @@ async def query(args):
     for row in plans.values():
         instructions[row["query"]] = (
             'Return only {"parts":[{"id":1,"answer":"...","citations":[...]}]}. '
-            'Answer each listed part. For percentages use only the values in requested order, '
-            'comma separated. Otherwise give a short phrase. Cite a chart with {"chart_id":'
+            'Answer each listed part. For numeric readings use only the values in requested order, '
+            'comma separated. For a qualitative answer or a question asking whether values '
+            'changed, give a short phrase. Cite a chart with {"chart_id":'
             '"chart_XXXXX_XX.png"} using its original filename, or text with {"paragraph_id":'
             '"paragraph_...","quote":"exact excerpt"}. If insufficient use null and []. Parts: '
             + json.dumps(row["parts"], ensure_ascii=False)
@@ -28,11 +29,18 @@ async def query(args):
     async def build_with_format(*params):
         rag = await build(*params)
         original = rag.aquery
+        build_messages = rag._build_vlm_messages_with_images
+
+        def formatted_messages(enhanced_prompt, user_query, system_prompt):
+            instruction = instructions[user_query]
+            prompt = f"{system_prompt}\n\n{instruction}" if system_prompt else instruction
+            return build_messages(enhanced_prompt, user_query, prompt)
 
         async def formatted(question, **options):
             result = await original(question, user_prompt=instructions[question], **options)
             return result if isinstance(result, str) and result.strip() else '{"parts":[]}'
 
+        rag._build_vlm_messages_with_images = formatted_messages
         rag.aquery = formatted
         return rag
 

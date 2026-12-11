@@ -1,11 +1,11 @@
-"""Generate or score the fixed 49-question main baseline using the chart checkout."""
+"""Prepare or score the fixed 49-question baseline from the main checkout."""
 import argparse
 import json
 from pathlib import Path
 
-from raganything_chart.subquestions import split_question
-from reproduce.chart_structured49 import (
-    by_id, evaluate, grade_part, groups, json_object, metric, parse_text, text_plan,
+from reproduce.main49_rules import (
+    by_id, evaluate, grade_part, groups, json_object, metric, parse_text,
+    split_question, text_plan,
 )
 
 

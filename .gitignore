@@ -88,3 +88,5 @@ exp/mmlongbench_doc/storage/
 exp/mmlongbench_doc/*.txt
 exp/chart_mrag/
 data/chart-mrag/
+data/
+docx/

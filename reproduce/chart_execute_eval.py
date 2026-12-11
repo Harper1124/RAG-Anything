@@ -69,7 +69,7 @@ def evaluate(row, prediction, gold, charts, baseline):
                     values.extend(numbers(expected))
             support = support and Counter(actual) == Counter(values)
         single = len(numbers(expected)) == 1
-        top = old_top(row, p) if baseline else next(
+        top = old_top(row, p) if baseline and "candidates" not in p else next(
             (group[0]["obs_id"] for group in p["candidates"] if group), None)
         if top and not any(top in charts[c] for c in allowed):
             raise ValueError("candidate outside frozen charts")
@@ -123,7 +123,8 @@ def main():
         predictions = by_id(file)
         if predictions.keys() != rows.keys():
             parser.error(f"ID mismatch in {file}")
-        if name == "after" and any(p["expanded_sha256"] != sha for p in predictions.values()):
+        if any(p.get("expanded_sha256", sha if name == "before" else None) != sha
+               for p in predictions.values()):
             parser.error("expanded checksum mismatch")
         details = [evaluate(row, predictions[k], targets[k], charts, name == "before")
                    for k, row in rows.items()]

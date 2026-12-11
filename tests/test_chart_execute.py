@@ -52,11 +52,18 @@ class ExecutionTests(unittest.TestCase):
     def test_image_only(self):
         row, charts = fixture(observation("one", "8%", ""))
 
+        calls = []
         async def complete(messages):
-            return '{"answer":"15%","status":"supported","citations":["C1"]}'
+            calls.append(messages)
+            year = 1989 if len(calls) == 1 else 2021
+            return ('{"status":"supported","points":[{"panel":"Fathers","series":"Employment",'
+                    '"year":%d,"month":"July","percent":15}]}' % year)
 
         result = asyncio.run(resolve(row, answer(row, charts), [(row["ranked"][0], {})], complete))
         self.assertEqual(result["parts"][0]["citations"], [dict(chart_id="a")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["parts"][0]["answer"], "15%")
+        self.assertEqual(result["parts"][0]["visual_points"][0]["year"], 2021)
 
     def test_correct_number_wrong_group(self):
         row, charts = fixture(observation("one", "8%", "Jul 2021"),

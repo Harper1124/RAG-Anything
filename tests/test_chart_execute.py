@@ -81,7 +81,7 @@ class ExecutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(row, result, gold, charts, False)
 
-    def test_insufficient_retries_with_enlarged_verified_region(self):
+    def test_server_response_arrays_retry_with_enlarged_verified_region(self):
         import base64
         import io
 
@@ -91,27 +91,38 @@ class ExecutionTests(unittest.TestCase):
         Image.new("RGB", (840, 1036)).save(source, format="PNG")
         encoded = base64.b64encode(source.getvalue()).decode("ascii")
         image = dict(type="image_url", image_url=dict(url=f"data:image/png;base64,{encoded}"))
-        part = dict(target=dict(groups=["fathers"], years=["1989"],
-                                categories=["unable to find work"], months=[]), validation_errors=[])
-        calls = []
+        refusal = '''```json
+[{"status":"insufficient","blocked_at":["panel","series","year"],"reason":"tick unclear","points":[]}]
+```'''
+        point = '{"panel":"Mothers","series":"In school","year":"2021","month":null,"percent":4}'
+        for first, second, status, expected in (
+            (refusal, f"[{point}]", "insufficient", ["4%"]),
+            ("unparseable reply", f"[{point}]", "invalid", ["4%"]),
+            (refusal, f"[{point},{point}]", "insufficient", []),
+        ):
+            with self.subTest(first=first, second=second):
+                part = dict(target=dict(groups=["mothers"], years=["2021"],
+                                        categories=["in school"], months=[]), validation_errors=[])
+                calls = []
 
-        async def complete(messages):
-            images = [item for item in messages[-1]["content"] if item["type"] == "image_url"]
-            self.assertEqual(len(images), 1)
-            calls.append(images[0])
-            if len(calls) == 1:
-                return '{"status":"insufficient","blocked_at":"year","reason":"tick unclear","points":[]}'
-            return ('{"status":"supported","points":[{"panel":"Fathers","series":"Unable to find work",'
-                    '"year":1989,"percent":15}]}')
+                async def complete(messages):
+                    images = [item for item in messages[-1]["content"] if item["type"] == "image_url"]
+                    self.assertEqual(len(images), 1)
+                    calls.append(images[0])
+                    return first if len(calls) == 1 else second
 
-        result = asyncio.run(read_points(part, {}, image, "03_02", complete, source_sha=REASON_CHART_SHA))
-        self.assertEqual(result[0]["value"], "15%")
-        self.assertEqual(part["visual_attempts"][0]["blocked_at"], "year")
-        self.assertEqual(part["visual_attempts"][1]["view"], "verified_region")
-        crop_data = base64.b64decode(calls[1]["image_url"]["url"].split(",")[1])
-        with Image.open(io.BytesIO(crop_data)) as crop:
-            self.assertGreater(crop.height, 1036)
-            self.assertLess(crop.width, crop.height)
+                result = asyncio.run(read_points(part, {}, image, "03_02", complete,
+                                                 source_sha=REASON_CHART_SHA))
+                self.assertEqual([p["value"] for p in result], expected)
+                initial, retry = part["visual_attempts"]
+                self.assertEqual(initial["status"], status)
+                if status == "insufficient":
+                    self.assertEqual(initial["reported_stages"], ["panel", "series", "year"])
+                self.assertEqual(retry["view"], "verified_region")
+                crop_data = base64.b64decode(calls[1]["image_url"]["url"].split(",")[1])
+                with Image.open(io.BytesIO(crop_data)) as crop:
+                    self.assertGreater(crop.height, 1036)
+                    self.assertLess(crop.width, crop.height)
 
     def test_arithmetic_and_placeholders(self):
         pair = [{"value": "12.1%"}, {"value": "12%"}]

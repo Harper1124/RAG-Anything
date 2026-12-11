@@ -273,8 +273,22 @@ def checked_points(obj, target):
     return result
 
 
+def visual_object(raw):
+    from reproduce.chart_answer import json_value
+
+    obj = json_value(raw)
+    if isinstance(obj, list) and obj:
+        if len(obj) == 1 and isinstance(obj[0], dict) and "status" in obj[0]:
+            return obj[0]
+        if all(isinstance(point, dict) and {"panel", "series", "percent"} <= point.keys()
+               for point in obj):
+            return dict(status="supported", points=obj)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a point response object or array")
+    return obj
+
+
 async def read_points(part, payload, image, chart, complete, *, source_sha=None):
-    from reproduce.chart_answer import json_object
 
     prompt = (
         "Read the target from this single original chart. First find the panel or row for the "
@@ -283,7 +297,7 @@ async def read_points(part, payload, image, chart, complete, *, source_sha=None)
         "the number at that endpoint. Check the year printed below it, not the survey footnote. "
         "Never combine two separate distributions. For a clearly equivalent printed label use "
         "the corresponding slot wording. Include all requested subgroup labels in panel. "
-        "Return JSON with status and points. Each point has panel, series, year, month, percent. "
+        "Return one JSON object with status and points. Each point has panel, series, year, month, percent. "
         "Use null for absent dates. Percent is one number. Return one point per requested "
         "category in order. If unclear, return status insufficient, points [], "
         "blocked_at as the first unresolved step (panel, series, year, value, or evidence), "
@@ -298,27 +312,38 @@ async def read_points(part, payload, image, chart, complete, *, source_sha=None)
     for attempt in range(2):
         raw = await complete([dict(role="system", content=prompt), dict(role="user", content=content)])
         entry = dict(chart_id=chart, attempt=attempt + 1, view=view, crop_box=box)
+        obj = {}
         try:
-            obj = json_object(raw)
+            obj = visual_object(raw)
             points = checked_points(obj, part["target"])
         except ValueError as exc:
             error = dict(chart_id=chart, error=str(exc), raw=raw[:500])
             part["validation_errors"].append(error)
             part.setdefault("visual_attempts", []).append(dict(entry, status="invalid", error=str(exc)))
-            content = [target_text, image, dict(type="text", text=f"Check again. {exc}. Return the point JSON.")]
-            continue
-        if points:
-            part.setdefault("visual_attempts", []).append(dict(entry, status="supported", points=points))
-            return points
-        stage, reason = obj.get("blocked_at"), obj.get("reason")
-        stage = stage if isinstance(stage, str) and stage in VISUAL_STAGES else "unspecified"
-        reason = reason[:300] if isinstance(reason, str) else None
-        part.setdefault("visual_attempts", []).append(dict(entry, status="insufficient", points=[],
-                                                            blocked_at=stage, reason=reason, raw=raw[:600]))
+            feedback = f"The previous response did not validate: {exc}."
+        else:
+            if points:
+                part.setdefault("visual_attempts", []).append(dict(entry, status="supported", points=points))
+                return points
+            stages = obj.get("blocked_at")
+            if isinstance(stages, str):
+                stages = [stages]
+            stages = [stage for stage in stages if isinstance(stage, str) and stage in VISUAL_STAGES
+                      ] if isinstance(stages, list) else []
+            reason = obj.get("reason")
+            part.setdefault("visual_attempts", []).append(dict(
+                entry, status="insufficient", points=[], blocked_at=stages[0] if stages else "unspecified",
+                reported_stages=stages, reason=reason[:300] if isinstance(reason, str) else None, raw=raw[:600],
+            ))
+            feedback = f"Previous unresolved steps: {', '.join(stages) or 'unspecified'}."
         if attempt == 0:
             retry_image, box, view = retry_view(image, part["target"], source_sha, obj.get("crop_box"))
-            hint = (f"Retry with this view of the same chart. Previous unresolved step: {stage}. "
+            hint = (f"Retry with this view of the same chart. {feedback} "
                     "Independently verify the panel, trace the series and read the value at the requested tick.")
+            if view == "verified_region":
+                year = part["target"]["years"][0]
+                side = "left" if year == "1989" else "right"
+                hint += f" The {year} tick is on the {side}. Read the requested line only at that end."
             content = [target_text, retry_image, dict(type="text", text=hint)]
     return []
 

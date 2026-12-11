@@ -56,7 +56,7 @@ def messages_for(result, image_root):
     return [dict(role="system", content=INSTRUCTIONS), dict(role="user", content=content)], chart_ids
 
 
-def json_object(raw):
+def json_value(raw):
     raw = re.sub(r"^\s*<think>.*?</think>", "", raw, flags=re.S).strip()
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.S | re.I)
     if fenced:
@@ -71,6 +71,11 @@ def json_object(raw):
         result, end = json.JSONDecoder().raw_decode(raw, start)
         if raw[end:].strip():
             raise ValueError("unexpected text after JSON")
+    return result
+
+
+def json_object(raw):
+    result = json_value(raw)
     if not isinstance(result, dict):
         raise ValueError("expected an answer object")
     return result

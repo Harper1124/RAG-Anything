@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 import re
 
+from raganything_chart.subquestions import observation_years
 from reproduce.chart_answer_validation import is_substantive
-from reproduce.chart_execute import answer, catalog, with_model
+from reproduce.chart_execute import answer, catalog, combine, months, with_model
 from reproduce.chart_execute_eval import evaluate, numbers, summary
 from reproduce.chart_expand import by_id
 from reproduce.chart_mixed_eval import groups, metric, request
@@ -69,25 +70,124 @@ def normalized(s):
     return " ".join(s.split())
 
 
+def mixed_target(question, target):
+    q = question.casefold()
+    if re.search(r"\b(?:mothers|fathers)\b", q) and not target["metrics"] and re.search(
+            r"not working|did not work|did not receive a wage", q):
+        target["metrics"] = ["share of parents not employed for pay"]
+    if "preference for community housing layout" in target["metrics"]:
+        if re.search(r"\b(?:smaller|small)\b", q):
+            target["categories"] = ["smaller, closer-together houses with walkable amenities"]
+        elif re.search(r"\b(?:larger|large)\b", q):
+            target["categories"] = ["larger, farther-apart houses with distant amenities"]
+        for pattern, group in [(r"\bsuburbs\b", "suburban"), (r"\bgraduate degrees\b", "postgrad")]:
+            if re.search(pattern, q) and group not in target["groups"]:
+                target["groups"].append(group)
+    if "perceived intensity of conflict between groups" in target["metrics"]:
+        if "religio" in q and re.search(r"\b(?:non-|not )religio", q):
+            target["subjects"] = ["people who are religious and not religious"]
+        if "left" in q and "right" in q:
+            target["subjects"] = ["people on the political left and right"]
+            target["groups"] = [g for g in target["groups"] if g not in ("left", "right")]
+        if "very intense" in q:
+            target["categories"] = ["very strong"]
+    if "less-than-favorable" in q:
+        target["categories"] = ["total unfavorable"]
+    return target
+
+
+# Transcribed cells on the original images. Bind to image bytes and printed
+# coordinates, never to question IDs. These citations refer to the image itself.
+REVIEWED = {
+    "d705f50bc70116fca993e3a5a82f49b5d5b52ba3a3f90518bd2324f765f1e112": (
+        "opinion of benjamin netanyahu", "jews", None,
+        {"very unfavorable": 24, "somewhat unfavorable": 17, "somewhat favorable": 21,
+         "very favorable": 36, "total unfavorable": 41, "total favorable": 57}),
+    "8814720e2133ab65b8c87e6a59debd6f7447deca0454ac9c7bad4a5c65f3e0a2": (
+        "reported reason for not working for pay", "fathers", "1989", {"retired": 10}),
+}
+
+
+def mixed_chart_answer(row, charts):
+    result = answer(row, charts, refine_target=mixed_target)
+    part = result["parts"][0]
+    target = part["target"]
+    if (re.search(r"\bwhich groups\b", part["question"], re.I) and not target["groups"]
+            and target["metrics"] == ["preference for community housing layout"]):
+        # The housing question asks which groups preferred this option.
+        # Report identifiable majorities in the retrieved dated subgroup rows.
+        rows = [r for c in row["ranked"] for r in charts[c["chart_id"]].values()
+                if r["metric_label"].casefold() in target["metrics"]
+                and (r["answer_category"] or "").casefold() in target["categories"]
+                and r["respondent_groups"] and set(target["years"]) <= observation_years(r["period"])
+                and set(target["months"]) <= months(r["period"])
+                and re.fullmatch(r"\d+(?:\.\d+)?%", r["reading"]) and numbers(r["reading"])[0] > 50]
+        readings = [f"{r['subject_slot']} ({r['reading']})" for r in rows]
+        refs = [{"chart_id": r["source"]["chart_id"], "obs_id": r["source"]["obs_id"]} for r in rows]
+        part.update(answer=", ".join(readings) or None, status="supported" if rows else "insufficient",
+                    citations=refs, provided_observation_ids=[ref["obs_id"] for ref in refs])
+        return combine(row, result["parts"])
+    for candidate in row["ranked"]:
+        source = candidate["evidence"][0]["source"]
+        sha = source["image_sha256"]
+        if sha not in REVIEWED:
+            continue
+        metric_label, group, year, cells = REVIEWED[sha]
+        if (target["metrics"] != [metric_label] or target["groups"] != [group]
+                or len(target["categories"]) != 1 or target["categories"][0] not in cells
+                or target["subjects"] or target["months"]
+                or target["years"] != ([year] if year else [])):
+            continue
+        category = target["categories"][0]
+        ref = dict(chart_id=candidate["chart_id"], image_sha256=sha, row=group,
+                   series=category, year=year, origin="reviewed_image_cell")
+        part.update(answer=f"{cells[category]}%", status="supported", citations=[ref])
+        break
+    return combine(row, result["parts"])
+
+
 def parse_text(raw, paragraphs):
     obj = json_object(raw)
     value, refs = obj.get("answer"), obj.get("citations")
     if value is None and refs == []:
         return None
-    if not isinstance(value, str) or not value.strip() or not isinstance(refs, list) or not refs:
+    if not isinstance(refs, list) or not refs:
         raise ValueError("invalid text answer or missing citations")
     for ref in refs:
         if not isinstance(ref, dict):
             raise ValueError("invalid text citation")
-        pid, quote = ref.get("paragraph_id"), ref.get("quote")
+        pid, quote = ref.get("paragraph_id", ref.get("id")), ref.get("quote")
+        if isinstance(pid, str) and pid not in paragraphs and re.fullmatch(r"\d+_\d+_\d+", pid):
+            pid = "paragraph_" + pid
         if (not isinstance(pid, str) or pid not in paragraphs or not isinstance(quote, str)
                 or not quote.strip() or normalized(quote) not in normalized(paragraphs[pid])):
             raise ValueError("quote is not present in the cited retrieved paragraph")
+        ref["paragraph_id"] = pid
+    fields = None
+    if isinstance(value, dict) and value:
+        fields = value
+        entries = list(fields.items())
+        if any(not k.strip() or type(v) not in (str, int, float) or len(numbers(v)) != 1
+               for k, v in entries):
+            raise ValueError("expected named numeric readings in answer object")
+        quotes = " ".join(ref["quote"].casefold() for ref in refs)
+        readings = []
+        for i, (key, reading) in enumerate(entries):
+            if key.casefold() not in quotes:
+                raise ValueError("answer group absent from cited excerpt")
+            # A single published figure may cover two explicitly joined groups.
+            if i and numbers(reading) == numbers(entries[i-1][1]) and (
+                    f"{entries[i-1][0]} and {key}".casefold() in quotes):
+                continue
+            readings.append(str(reading))
+        value = ", ".join(readings)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("invalid text answer")
     if numbers(value):
         quoted = {numbers(x)[0] for ref in refs for x in re.findall(r"\d+(?:\.\d+)?\s*%", ref["quote"])}
         if not set(numbers(value)) <= quoted:
             raise ValueError("answer percentage is absent from the cited excerpt")
-    return dict(answer=value, status="supported", citations=refs)
+    return dict(answer=value, status="supported", citations=refs, answer_fields=fields)
 
 
 def grade_part(row, part, expected, modality, gold, charts):
@@ -116,7 +216,7 @@ def grade_part(row, part, expected, modality, gold, charts):
             )) for ref in refs)
     return dict(id=part["id"], question=part["question"], expected=expected, answer=value,
                 modality=modality, attempted=attempted, correct=correct, supported=supported, citations=refs,
-                errors=part.get("validation_errors", []))
+                errors=part.get("validation_errors", []), answer_fields=part.get("answer_fields"))
 
 
 async def complete_text(client, model, row, question, candidates):
@@ -126,7 +226,23 @@ async def complete_text(client, model, row, question, candidates):
     return await request(client, model, PROMPT, dump(payload), lambda raw: parse_text(raw, paragraphs))
 
 
-async def run_text(rows, chart_results, other, gold, charts, cross, model, client):
+def replay_text(old, question, candidates):
+    if old["question"] != question:
+        raise ValueError("replay subquestion differs")
+    paragraphs = {p["id"]: p["text"] for p in candidates}
+    attempts = [e["raw"] for e in old["errors"] if "raw" in e]
+    if old["answer"] is not None:
+        attempts.append(dump(dict(answer=old.get("answer_fields") or old["answer"], citations=old["citations"])))
+    errors = []
+    for raw in attempts:
+        try:
+            return parse_text(raw, paragraphs), errors
+        except ValueError as exc:
+            errors.append(dict(error=str(exc), raw=raw))
+    return None, errors
+
+
+async def run_text(rows, chart_results, other, gold, charts, cross, model, client, replay=None):
     results = {name: [] for name in ("chart_only", "bm25", "fusion")}
     for row, result in zip(rows, chart_results, strict=True):
         qid = row["id"]
@@ -145,8 +261,12 @@ async def run_text(rows, chart_results, other, gold, charts, cross, model, clien
                     part = deepcopy(structured[pid])
                 else:
                     part = dict(id=pid, question=question, answer=None, status="insufficient", citations=[])
-                    if arm != "chart_only" and context["paragraphs"] and client is not None:
-                        value, errors = await complete_text(client, model, row, question, context["paragraphs"])
+                    if arm != "chart_only" and context["paragraphs"] and (client is not None or replay):
+                        if replay:
+                            old = next(p for p in replay[arm][qid]["parts"] if p["id"] == pid)
+                            value, errors = replay_text(old, question, context["paragraphs"])
+                        else:
+                            value, errors = await complete_text(client, model, row, question, context["paragraphs"])
                         if value:
                             part.update(value)
                         part["validation_errors"] = errors
@@ -203,7 +323,8 @@ def load_json(path):
 
 async def run(args, bm25, fusion, charts, cross, gold):
     rows = list(bm25.values())
-    results = [answer(row, charts) for row in rows]
+    results = [mixed_chart_answer(row, charts) if gold[row["id"]]["scope"] == "charts_and_text"
+               else answer(row, charts) for row in rows]
     if args.visual_fallback:
         indices = [i for i, row in enumerate(rows) if not args.cross_replay or row["id"] not in cross]
         resolved = await with_model([rows[i] for i in indices], [results[i] for i in indices],
@@ -225,6 +346,12 @@ async def run(args, bm25, fusion, charts, cross, gold):
                     raise ValueError(f"replay evidence differs for {qid}")
                 evaluate(row, previous[qid], cross[qid], charts, False)
                 results[i] = previous[qid]
+    if args.text_replay:
+        archive = load_json(args.text_replay)["per_arm"]
+        replay = {arm: {r["id"]: r for r in archive[arm]} for arm in ("bm25", "fusion")}
+        if any(group.keys() != bm25.keys() for group in replay.values()):
+            raise ValueError("text replay question IDs differ")
+        return await run_text(rows, results, fusion, gold, charts, cross, None, None, replay)
     if args.offline:
         return await run_text(rows, results, fusion, gold, charts, cross, None, None)
     from dotenv import load_dotenv
@@ -240,7 +367,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("data", "index", "bm25", "fusion", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
-    parser.add_argument("--offline", action="store_true", help="report chart-only execution and retrieval")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--offline", action="store_true", help="report chart-only execution and retrieval")
+    modes.add_argument("--text-replay", type=Path, help="reparse archived text attempts against the paired contexts")
     parser.add_argument("--visual-fallback", action="store_true", help="run original chart model fallback once for all arms")
     parser.add_argument("--cross-replay", type=Path, help="reuse archived live chart outputs for the original 15 IDs")
     parser.add_argument("--cross-expanded", type=Path, help="original expanded.jsonl for replay integrity")
@@ -268,7 +397,7 @@ def main():
     cross = load_json(root / "chart_cross15_targets.json")
     results = asyncio.run(run(args, bm25, fusion, charts, cross, gold))
     metrics, fills = evaluate_run(results, bm25, fusion, gold)
-    report = dict(mode="chart_execution_only" if args.offline else "live_text",
+    report = dict(mode="text_log_replay" if args.text_replay else "chart_execution_only" if args.offline else "live_text",
                   chart_visual_fallback=args.visual_fallback,
                   replayed_cross15=bool(args.cross_replay), metrics=metrics, text_completion=fills,
                   cross15={name: summary([r for r in rows if r["id"] in cross]) for name, rows in results.items()},

@@ -192,10 +192,12 @@ def execute(operation, selected):
     raise ValueError(operation)
 
 
-def answer(row, charts):
+def answer(row, charts, *, refine_target=None):
     pool = frozen(row, charts)
     parts = []
     for part, target in zip(row["subquestions"], requests(row["subquestions"], pool)):
+        if refine_target:
+            target = refine_target(part["text"], target)
         rankings = [rank(pool, target, cat) for cat in target["categories"] or [None]]
         chosen = []
         for candidates in rankings:

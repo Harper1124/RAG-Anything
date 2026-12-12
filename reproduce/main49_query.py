@@ -13,12 +13,17 @@ async def query(args):
     instructions = {}
     for row in plans.values():
         instructions[row["query"]] = (
-            'Return only {"parts":[{"id":1,"answer":"...","citations":[...]}]}. '
+            'Return one valid JSON object with a parts array. Use each listed integer id once. '
+            'Each citations array contains JSON objects, never bare strings. '
+            'Example chart part: {"id":1,"answer":"12%","citations":[{"chart_id":"chart_00001_01"}]}. '
+            'Example text part: {"id":2,"answer":"34%","citations":[{"paragraph_id":"paragraph_00001_01_01",'
+            '"quote":"exact excerpt from the retrieved paragraph"}]}. '
+            'These examples illustrate syntax only. Do not reuse their values or IDs. '
             'Answer each listed part. For numeric readings use only the values in requested order, '
             'comma separated. For a qualitative answer or a question asking whether values '
-            'changed, give a short phrase. Cite a chart with {"chart_id":'
-            '"chart_XXXXX_XX.png"} using its original filename, or text with {"paragraph_id":'
-            '"paragraph_...","quote":"exact excerpt"}. If insufficient use null and []. Parts: '
+            'changed, give a short phrase. Cite charts by their retrieved source ID. '
+            'If evidence is insufficient, use null for answer and [] for citations. '
+            'Do not add prose before or after the JSON. Parts: '
             + json.dumps(row["parts"], ensure_ascii=False)
         )
     qa = chart_mrag.questions(args.data)

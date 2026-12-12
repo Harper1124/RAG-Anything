@@ -1,7 +1,9 @@
 """Prepare or score the fixed 49-question baseline from the main checkout."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
+import re
 
 from reproduce.main49_rules import (
     by_id, evaluate, grade_part, groups, json_object, metric, parse_text,
@@ -11,6 +13,24 @@ from reproduce.main49_rules import (
 
 def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def chart_citations(refs, retrieved, images):
+    if not isinstance(refs, list) or not refs:
+        return []
+    normalized = []
+    for ref in refs:
+        value = ref.get("chart_id") if isinstance(ref, dict) and set(ref) == {"chart_id"} else ref
+        if not isinstance(value, str):
+            return []
+        filename = images.get(value, value)
+        cached = re.fullmatch(r"(chart_\d+_\d+)-[a-f0-9]{64}\.jpg", filename)
+        if cached:
+            filename = images.get(cached[1])
+        if filename not in retrieved:
+            return []
+        normalized.append({"chart_id": filename})
+    return normalized
 
 
 def run(args):
@@ -51,6 +71,7 @@ def run(args):
         paragraphs = {k: texts[k]["text"] for k in retrieved if k in texts}
         allowed = {images[k] for k in retrieved if k in images}
         row["ranked"] = [dict(chart_id=f) for f in allowed]
+        output_error = None
         try:
             items = json_object(pred["answer"])["parts"]
             if not isinstance(items, list) or any(not isinstance(p, dict) or type(p.get("id")) is not int for p in items):
@@ -58,29 +79,40 @@ def run(args):
             by_part = {p["id"]: p for p in items}
             if len(by_part) != len(items) or by_part.keys() - {p[0] for p in plan}:
                 raise ValueError("Duplicate or unknown part ID")
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as exc:
+            output_error = str(exc)
             by_part = {}
         parts = []
         for i, s, modality, expected in plan:
             part = dict(id=i, question=s, answer=None, status="insufficient", citations=[],
                         candidates=[], provided_charts=list(allowed), provided_observation_ids=[])
-            obj = by_part.get(i, {})
-            if modality == "text":
+            obj = by_part.get(i)
+            error = None
+            if obj is None:
+                error = "missing part" if output_error is None else "invalid question response"
+            elif modality == "text":
                 try:
                     part.update(parse_text(json.dumps(obj), paragraphs) or {})
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    error = str(exc)
+            elif obj.get("answer") is None and obj.get("citations") == []:
+                pass
             else:
-                value, refs = obj.get("answer"), obj.get("citations")
-                if isinstance(value, str) and isinstance(refs, list) and refs and all(
-                    isinstance(r, dict) and set(r) == {"chart_id"} and isinstance(r["chart_id"], str)
-                    and r["chart_id"] in allowed for r in refs
-                ):
+                value = obj.get("answer")
+                refs = chart_citations(obj.get("citations"), allowed, images)
+                if isinstance(value, str) and refs:
                     part.update(answer=value, citations=refs, status="supported")
+                else:
+                    error = "invalid chart answer or citation outside retrieved charts"
+            if error:
+                part["validation_errors"] = [error]
             parts.append(part if key in cross else grade_part(row, part, expected, modality, ref, {}))
         result = (evaluate(row, dict(question=question, parts=parts), cross[key], {}, False)
                   if key in cross else dict(id=key, parts=parts, correct=all(p["correct"] for p in parts)))
         result["scope"] = ref["scope"]
+        result["output_error"] = output_error
+        for graded, part in zip(result["parts"], parts, strict=True):
+            graded["errors"] = part.get("errors", part.get("validation_errors", []))
         details.append(result)
     args.work.mkdir(parents=True, exist_ok=True)
     if not scoring:
@@ -105,7 +137,11 @@ def run(args):
                              answer_accuracy=metric(sum(r["correct"] for r in rows), len(rows)),
                              part_accuracy=metric(sum(p["correct"] for p in parts), len(parts)),
                              citation_support=metric(sum(p["supported"] for p in parts), sum(p["attempted"] for p in parts)))
-    write_json(args.work / "main49_scores.json", dict(metrics=report, questions=details))
+    diagnostics = dict(
+        invalid_question_outputs=sum(r["output_error"] is not None for r in details),
+        rejected_parts=Counter(error for r in details for p in r["parts"] for error in p["errors"]),
+    )
+    write_json(args.work / "main49_scores.json", dict(metrics=report, diagnostics=diagnostics, questions=details))
     print(json.dumps(report, indent=2))
 
 

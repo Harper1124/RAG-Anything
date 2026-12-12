@@ -239,7 +239,7 @@ def write_chart_graph(graph, file_name, workspace=""):
         temporary.unlink(missing_ok=True)
 
 
-async def run(args):
+async def run(args, *, generate=None, query_profile=None):
     from dotenv import load_dotenv
     load_dotenv(".env", override=False)
     corpus = read_corpus(args.data)
@@ -328,7 +328,10 @@ async def run(args):
             return
 
         query_digest = hashlib.sha256(json.dumps({k: r["query"] for k, r in qa.items()}, sort_keys=True).encode()).hexdigest()
-        bind(db, "query", [args.mode, args.seed, query_digest])
+        query_config = [args.mode, args.seed, query_digest]
+        if query_profile is not None:
+            query_config.append(query_profile)
+        bind(db, "query", query_config)
         keys = sorted(qa)
         random.Random(args.seed).shuffle(keys)
         done = records(db, "answers")
@@ -341,7 +344,11 @@ async def run(args):
             evidence = evidence_ids(result, corpus)
             if not evidence:
                 print(f"{key}: no retrieval chunks; continuing with {args.mode} generation", flush=True)
-            answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str((args.work / "chart_images").resolve())], **options)
+            image_root = (args.work / "chart_images").resolve()
+            if generate is None:
+                answer = await rag.aquery(question, mode=args.mode, extra_safe_dirs=[str(image_root)], **options)
+            else:
+                answer, evidence = await generate(rag, question, evidence, corpus, image_root)
             if not isinstance(answer, str) or not answer.strip():
                 raise RuntimeError(f"Empty model answer for {key}")
             save(db, "answers", key, dict(id=key, query=question, answer=answer, retrieved=evidence))

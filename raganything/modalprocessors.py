@@ -498,6 +498,9 @@ class BaseModalProcessor:
             "full_doc_id": actual_doc_id,  # Use proper document ID
             "file_path": file_path,
         }
+        chart_info = entity_info if "_chart_record" in entity_info else None
+        if chart_info is not None:
+            chunk_data["is_multimodal"] = True
 
         # 写入原始 chunk 存储，供 doc_status 和后续图谱合并引用。
         await self.text_chunks_db.upsert({chunk_id: chunk_data})
@@ -542,7 +545,8 @@ class BaseModalProcessor:
 
         # 再对 chunk 文本做实体/关系抽取，把模态描述融入通用知识图谱。
         chunk_results = await self._process_chunk_for_extraction(
-            chunk_id, entity_info["entity_name"], batch_mode
+            chunk_id, entity_info["entity_name"], batch_mode,
+            **({"chart_info": chart_info} if chart_info is not None else {}),
         )
 
         return (
@@ -733,7 +737,7 @@ class BaseModalProcessor:
         return self._progressive_quote_fix(json_str)
 
     async def _process_chunk_for_extraction(
-        self, chunk_id: str, modal_entity_name: str, batch_mode: bool = False
+        self, chunk_id: str, modal_entity_name: str, batch_mode: bool = False, *, chart_info=None
     ):
         """Process chunk for entity and relationship extraction"""
         chunk_data = await self.text_chunks_db.get_by_id(chunk_id)
@@ -761,7 +765,7 @@ class BaseModalProcessor:
         chunks = {chunk_id: chunk_data}
 
         # 抽取实体和关系。
-        chunk_results = await extract_entities(
+        chunk_results = [] if chart_info is not None else await extract_entities(
             chunks=chunks,
             global_config=self.global_config,
             pipeline_status=pipeline_status,
@@ -806,12 +810,25 @@ class BaseModalProcessor:
 
             processed_chunk_results.append((maybe_nodes, maybe_edges))
 
+        if chart_info is not None:
+            from raganything_chart.native import chart_chunk_results
+
+            processed_chunk_results.append(await chart_chunk_results(
+                self.lightrag, chart_info, chunk_id, chunk_data
+            ))
+
         if not batch_mode:
             # 使用正确的 file_path 参数合并。
             file_path = chunk_data.get("file_path", "manual_creation")
             doc_id = chunk_data.get("full_doc_id")
-            await merge_nodes_and_edges(
-                chunk_results=chunk_results,
+            merge = merge_nodes_and_edges
+            if chart_info is not None:
+                from functools import partial
+                from raganything_chart.native import merge_chart_results
+
+                merge = partial(merge_chart_results, merge_nodes_and_edges)
+            await merge(
+                chunk_results=processed_chunk_results,
                 knowledge_graph_inst=self.knowledge_graph_inst,
                 entity_vdb=self.entities_vdb,
                 relationships_vdb=self.relationships_vdb,
@@ -1083,6 +1100,8 @@ class ChartModalProcessor(ImageModalProcessor):
     """Keep the image chunk format while extracting source-specific assertions."""
 
     async def parse_chart(self, item, item_info=None):
+        import hashlib
+
         from raganything_chart import digest, extract, slot_mode
 
         mode = slot_mode()
@@ -1098,10 +1117,12 @@ class ChartModalProcessor(ImageModalProcessor):
             if item.get(key)
         }
         try:
+            image_data = path.read_bytes()
             record = await extract(
-                path.read_bytes(), chart_id, self.modal_caption_func, context=context,
+                image_data, chart_id, self.modal_caption_func, context=context,
                 doc_id=info.get("doc_id"), page_idx=info.get("page_idx"), mode=mode,
             )
+            record["sha256"] = hashlib.sha256(image_data).hexdigest()
         except (ValueError, OSError) as exc:
             from raganything_chart import VERSION
 
@@ -1124,7 +1145,8 @@ class ChartModalProcessor(ImageModalProcessor):
             record = await self.parse_chart(item, item_info)
             target = Path(self.lightrag.working_dir) / "chart_records" / record["slot_mode"]
             target.mkdir(parents=True, exist_ok=True)
-            output = target / (digest(record["chart_id"]) + ".json")
+            chart_key = digest([record["doc_id"], record["chart_id"]])
+            output = target / (chart_key + ".json")
             with tempfile.NamedTemporaryFile(
                 dir=target, encoding="utf-8", mode="w", delete=False
             ) as fp:
@@ -1132,9 +1154,10 @@ class ChartModalProcessor(ImageModalProcessor):
             os.replace(fp.name, output)
             if not record["observations"]:
                 raise ValueError(record["errors"])
-            name = entity_name or f"Chart:{record['chart_id']}"
+            name = entity_name or f"Chart:{chart_key}"
             description = "\n".join(
-                [name] + [row["assertion"] for row in record["observations"]]
+                [f"Chart: {record['chart_id']} ({chart_key})"]
+                + [row["assertion"] for row in record["observations"]]
             )
             return description, {
                 "entity_name": name,
@@ -1142,6 +1165,8 @@ class ChartModalProcessor(ImageModalProcessor):
                 "summary": description,
                 "chart_id": record["chart_id"],
                 "chart_status": record["status"],
+                "_chart_record": record,
+                "_chart_context": item.get("chart_context") or {},
             }
         except Exception as exc:
             logger.warning(f"Chart extraction failed, using image description: {exc}")

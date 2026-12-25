@@ -746,6 +746,7 @@ class ProcessorMixin:
         # 先收集所有多模态 chunk 结果，再统一写入图谱，减少中途失败造成的半成品。
         all_chunk_results = []
         multimodal_chunk_ids = []
+        has_chart_results = False
 
         # 多模态 chunk 接在正文 chunk 之后，保持同一文档内的顺序可追踪。
         existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
@@ -790,6 +791,7 @@ class ProcessorMixin:
 
                     # 收集 chunk 结果，稍后批量处理。
                     all_chunk_results.extend(chunk_results)
+                    has_chart_results |= entity_info.get("entity_type") == "chart"
 
                     # 从 entity_info 中提取处理器实际创建的 chunk_id。
                     if entity_info and "chunk_id" in entity_info:
@@ -851,36 +853,9 @@ class ProcessorMixin:
 
         # 批量合并所有多模态处理结果，流程类似正文处理。
         if all_chunk_results:
-            from lightrag.operate import merge_nodes_and_edges
-            from lightrag.kg.shared_storage import (
-                get_namespace_data,
-                get_pipeline_status_lock,
+            await self._batch_merge_lightrag_style_type_aware(
+                all_chunk_results, file_path, doc_id, preserve_document_index=has_chart_results
             )
-
-            # 从共享存储获取 pipeline 状态和锁。
-            pipeline_status = await get_namespace_data("pipeline_status")
-            pipeline_status_lock = get_pipeline_status_lock()
-
-            await merge_nodes_and_edges(
-                chunk_results=all_chunk_results,
-                knowledge_graph_inst=self.lightrag.chunk_entity_relation_graph,
-                entity_vdb=self.lightrag.entities_vdb,
-                relationships_vdb=self.lightrag.relationships_vdb,
-                global_config=self.lightrag.__dict__,
-                full_entities_storage=self.lightrag.full_entities,
-                full_relations_storage=self.lightrag.full_relations,
-                doc_id=doc_id,
-                pipeline_status=pipeline_status,
-                pipeline_status_lock=pipeline_status_lock,
-                llm_response_cache=self.lightrag.llm_response_cache,
-                entity_chunks_storage=self.lightrag.entity_chunks,
-                relation_chunks_storage=self.lightrag.relation_chunks,
-                current_file_number=1,
-                total_files=1,
-                file_path=file_name,
-            )
-
-            await self.lightrag._insert_done()
 
         self.logger.info("Individual multimodal content processing complete")
 
@@ -1048,18 +1023,32 @@ class ProcessorMixin:
         chunk_ids = list(lightrag_chunks.keys())
 
         # 阶段 4：调用 LightRAG 的批量实体/关系抽取，补充正文式知识图谱边。
+        chart_items = [
+            data for data in multimodal_data_list if "_chart_record" in data["entity_info"]
+        ]
+        chart_chunk_ids = {data["chunk_id"] for data in chart_items}
+        generic_chunks = {key: chunk for key, chunk in lightrag_chunks.items()
+                          if key not in chart_chunk_ids}
         chunk_results = await self._batch_extract_entities_lightrag_style_type_aware(
-            lightrag_chunks
-        )
+            generic_chunks
+        ) if generic_chunks else []
 
         # 阶段 5：补充多模态块特有的 belongs_to 关系，连接 chunk 与主实体。
         enhanced_chunk_results = await self._batch_add_belongs_to_relations_type_aware(
             chunk_results, multimodal_data_list
         )
+        if chart_items:
+            from raganything_chart.native import chart_chunk_results
+
+            for data in chart_items:
+                chunk_id = data["chunk_id"]
+                enhanced_chunk_results.append(await chart_chunk_results(
+                    self.lightrag, data["entity_info"], chunk_id, lightrag_chunks[chunk_id]
+                ))
 
         # 阶段 6：把抽取结果合并进 LightRAG 图谱存储。
         await self._batch_merge_lightrag_style_type_aware(
-            enhanced_chunk_results, file_path, doc_id
+            enhanced_chunk_results, file_path, doc_id, preserve_document_index=bool(chart_items)
         )
 
         # 阶段 7：更新 doc_status 的 chunks_list，让文档状态包含新增多模态 chunk。
@@ -1086,6 +1075,7 @@ class ProcessorMixin:
 
             # 生成 chunk_id。
             chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
+            data["chunk_id"] = chunk_id
 
             # 计算 token 数。
             tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
@@ -1465,7 +1455,8 @@ class ProcessorMixin:
         return enhanced_chunk_results
 
     async def _batch_merge_lightrag_style_type_aware(
-        self, enhanced_chunk_results: List[Tuple], file_path: str, doc_id: str = None
+        self, enhanced_chunk_results: List[Tuple], file_path: str, doc_id: str = None,
+        *, preserve_document_index: bool = False,
     ):
         """Use LightRAG's merge_nodes_and_edges for batch merge"""
         from lightrag.kg.shared_storage import (
@@ -1480,7 +1471,13 @@ class ProcessorMixin:
         # 根据配置使用完整路径或文件名。
         file_ref = self._get_file_reference(file_path)
 
-        await merge_nodes_and_edges(
+        merge = merge_nodes_and_edges
+        if preserve_document_index:
+            from functools import partial
+            from raganything_chart.native import merge_chart_results
+
+            merge = partial(merge_chart_results, merge_nodes_and_edges)
+        await merge(
             chunk_results=enhanced_chunk_results,
             knowledge_graph_inst=self.lightrag.chunk_entity_relation_graph,
             entity_vdb=self.lightrag.entities_vdb,

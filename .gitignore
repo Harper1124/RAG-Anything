@@ -73,6 +73,7 @@ test_*
 !tests/test_hierarchy_*.py
 !tests/test_chart_mrag.py
 !tests/test_chart_pipeline.py
+!tests/test_native_chart_ingest.py
 
 # Cline files
 memory-bank/

@@ -175,7 +175,7 @@ async def answer(rag, question, corpus, charts, texts, images):
     content = [dict(type="text", text=question)]
     for key in charts:
         if key not in images:
-            images[key] = image_payload(Path(corpus[key]["img_path"]).read_bytes())
+            images[key] = image_payload(Path(corpus[key]["img_path"]).read_bytes(), image_format="jpeg")
         content.extend((dict(type="text", text=f"Chart evidence [{key}]"),
                         dict(type="image_url", image_url=dict(url=images[key]))))
     for key in texts:

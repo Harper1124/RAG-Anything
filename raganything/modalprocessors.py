@@ -871,11 +871,16 @@ class ImageModalProcessor(BaseModalProcessor):
         super().__init__(lightrag, modal_caption_func, context_extractor)
 
     def _encode_image_to_base64(self, image_path: str) -> str:
-        """Encode image to base64"""
+        """Encode image bytes for the JPEG data URL used by the vision adapter."""
         try:
-            with open(image_path, "rb") as image_file:
-                encoded_string = base64.b64encode(image_file.read()).decode("utf-8")
-            return encoded_string
+            data = Path(image_path).read_bytes()
+            if data.startswith(b"\x89PNG\r\n\x1a\n") or (
+                data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+            ):
+                from raganything_chart import image_payload
+
+                return image_payload(data, image_format="jpeg").split(",", 1)[1]
+            return base64.b64encode(data).decode("utf-8")
         except Exception as e:
             logger.error(f"Failed to encode image {image_path}: {e}")
             return ""
@@ -1121,6 +1126,7 @@ class ChartModalProcessor(ImageModalProcessor):
             record = await extract(
                 image_data, chart_id, self.modal_caption_func, context=context,
                 doc_id=info.get("doc_id"), page_idx=info.get("page_idx"), mode=mode,
+                image_format="jpeg",
             )
             record["sha256"] = hashlib.sha256(image_data).hexdigest()
         except (ValueError, OSError) as exc:

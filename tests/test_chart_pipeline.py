@@ -386,12 +386,16 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
     async def test_rag_processor(self):
         from raganything.modalprocessors import ChartModalProcessor
         from raganything.utils import get_processor_for_type
+        from reproduce.chart_native_mrag import answer
 
         args = self.setup_paths()
+        image = args.data / "a.png"
+        original = fixture("WEBP")
+        image.write_bytes(original)
         processor = ChartModalProcessor.__new__(ChartModalProcessor)
         processor.lightrag = SimpleNamespace(working_dir=args.work)
         processor.modal_caption_func = AsyncMock(return_value=response(ROW))
-        item = {"type": "image", "img_path": str(args.data / "a.png"), "is_chart": True}
+        item = {"type": "image", "img_path": str(image), "is_chart": True}
         registry = {"image": object(), "chart": processor}
         self.assertIs(get_processor_for_type(registry, "image", item), processor)
         self.assertIs(get_processor_for_type(registry, "image", {}), registry["image"])
@@ -399,3 +403,27 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("52%", text)
         self.assertEqual(info["chart_status"], "ok")
         self.assertEqual(len(list((args.work / "chart_records" / "simple").glob("*.json"))), 1)
+        url = processor.modal_caption_func.await_args.kwargs["messages"][1]["content"][1]["image_url"]["url"]
+        self.assert_jpeg_url(url)
+
+        processor.modal_caption_func = AsyncMock(return_value=json.dumps(dict(
+            detailed_description="Fallback description",
+            entity_info=dict(entity_name="Test chart", entity_type="image", summary="A chart"),
+        )))
+        with patch.object(processor, "parse_chart", side_effect=ValueError("force image fallback")):
+            text, info = await processor.generate_description_only(item)
+        self.assertEqual(info["chart_status"], "fallback")
+        payload = processor.modal_caption_func.await_args.kwargs["image_data"]
+        self.assert_jpeg_url("data:image/jpeg;base64," + payload)
+
+        reader = SimpleNamespace(vision_model_func=AsyncMock(return_value="52%"))
+        await answer(reader, "What is the reading?", {"a": item}, ["a"], [], {})
+        url = reader.vision_model_func.await_args.kwargs["messages"][1]["content"][-1]["image_url"]["url"]
+        self.assert_jpeg_url(url)
+        self.assertEqual(image.read_bytes(), original)
+
+    def assert_jpeg_url(self, url):
+        prefix, payload = url.split(",", 1)
+        self.assertEqual(prefix, "data:image/jpeg;base64")
+        with Image.open(io.BytesIO(base64.b64decode(payload))) as converted:
+            self.assertEqual(converted.format, "JPEG")

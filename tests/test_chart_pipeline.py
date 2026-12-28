@@ -53,7 +53,8 @@ PNG = fixture("PNG")
 
 
 def response(*rows):
-    return json.dumps({"observations": rows, "incomplete": False})
+    return json.dumps({"chart_context": {"entities": ["Example organization"]},
+                       "observations": rows, "incomplete": False})
 
 
 class ChartTests(unittest.IsolatedAsyncioTestCase):
@@ -292,7 +293,8 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             bad = (response(ROW, dict(ROW, value="72%")) if mode == "simple" else
                    json.dumps(dict(HIER, observations=HIER["observations"] +
                                    [dict(HIER["observations"][0], value="72")])))
-            raw = json.dumps(dict(panels=tables, incomplete=False))
+            raw = json.dumps(dict(chart_context={"entities": ["Example organization"]},
+                                  panels=tables, incomplete=False))
             vision = AsyncMock(side_effect=[bad, raw])
             record = await extract(PNG, "A", vision, mode=mode)
             self.assertIn(TABLE_RETRY, vision.await_args.args[0])
@@ -308,7 +310,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         panel = dict(axis="time", metric="Rate", unit="%", columns=[2020, 2021],
                      rows=[dict(subject="A", values=[None, "7.00"]),
                            dict(subject="B", values=[6])])
-        raw = json.dumps(dict(panels=[panel]))
+        raw = json.dumps(dict(chart_context={"entities": ["Example organization"]}, panels=[panel]))
         for mode in ("simple", "hierarchical"):
             vision = AsyncMock(side_effect=["{[truncated: increase --max-tokens]", raw])
             result = await extract(PNG, "A", vision, mode=mode)
@@ -327,6 +329,54 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vision.await_count, 2)
         vision = AsyncMock(side_effect=[response(ROW, {}), RuntimeError("offline")])
         self.assertEqual((await extract(PNG, "A", vision))["status"], "partial")
+
+    async def test_simple_named_population_and_single_cell_retry(self):
+        # Chart-MRAG panel layouts and printed values. Model replies are replayed.
+        conflict = "Religious and non-religious people"
+        groups = {
+            conflict: [55, 60, 67],
+            "Arab Israelis and Jewish Israelis": [66, 70, 80],
+            "People who support different political parties": [51, 56, 63],
+            "People on the political left and right": [74, 74, 75],
+        }
+        housing = {
+            "Total": [42, 57], "Urban": [57, 42], "Suburban": [43, 56], "Rural": [25, 74],
+            "White": [39, 60], "Black": [45, 54], "Hispanic": [48, 51], "Asian*": [62, 37],
+            "Ages 18-29": [55, 45], "Ages 30-49": [38, 61], "Ages 50-64": [35, 63], "65+": [45, 55],
+            "Postgrad": [54, 45], "College grad": [47, 53], "Some college": [37, 62],
+            "HS or less": [39, 60], "Rep/Lean Rep": [27, 72], "Conserv": [22, 77],
+            "Mod/Lib": [36, 63], "Dem/Lean Dem": [56, 43], "Cons/Mod": [49, 51], "Liberal": [65, 35],
+        }
+        cases = [
+            ("chart_00001_03", "Israeli adults", "group", "Very strong or strong conflicts",
+             ["Ages 50+", "30-49", "18-29"], groups, "[55,60]%"),
+            ("chart_00002_06", "U.S. adults", "category", "Community preference",
+             ["Smaller and closer", "Larger and farther apart"], housing, "42; 57"),
+        ]
+        for chart_id, population, axis, metric, columns, values, malformed_value in cases:
+            with self.subTest(chart=chart_id):
+                first = dict(_chart_context={"entities": [f"{population} conducted survey by Pew"]},
+                             observations=[dict(ROW, value=malformed_value)], incomplete=True)
+                table = dict(panels=[dict(metric=metric, unit="%", axis=axis, columns=columns,
+                                          rows=[dict(subject=key, values=row) for key, row in values.items()])],
+                             incomplete=False)
+                metadata = dict(chart_context={"entities": [population]})
+                vision = AsyncMock(side_effect=[json.dumps(r) for r in (first, table, metadata)])
+                result = await extract(PNG, chart_id, vision, mode="simple",
+                                       context={"_neighbor_text": "Do not copy this context."})
+                self.assertEqual(result["study_population"], population)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(vision.await_count, 3)
+                self.assertNotIn("Do not copy this context.", vision.await_args_list[0].args[0])
+                self.assertIn(TABLE_RETRY, vision.await_args_list[1].args[0])
+                expected = {(f"{row} / {column}", f"{value}%")
+                            for row, cells in values.items() for column, value in zip(columns, cells)}
+                observed = {(r["slots"]["visual"], r["slots"]["value"]) for r in result["observations"]}
+                self.assertEqual(observed, expected)
+                if axis == "group":
+                    self.assertIn("Israeli adults aged 50+", result["observations"][0]["assertion"])
+                    self.assertIn("Israeli adults aged 30-49", result["observations"][1]["assertion"])
+                    self.assertIn(conflict, result["observations"][0]["slots"]["qualifiers"])
 
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()

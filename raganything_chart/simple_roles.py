@@ -48,6 +48,9 @@ def extract_simple_roles(subject, metric, qualifiers, context, normalize):
     known_answers = {normalize(label): answer
                      for label, answer in context.get("answers", {}).items()}
     answer = known_answers.get(metric_key)
+    if answer is None and " / " in metric_key:
+        # The table reader joins the measured topic with its explicitly labelled column.
+        answer = known_answers.get(metric_key.rsplit(" / ", 1)[1])
     group = respondent(subject, normalize)
 
     if subject_key in PANELS:

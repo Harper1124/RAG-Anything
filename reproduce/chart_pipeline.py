@@ -27,7 +27,8 @@ from pathlib import Path                  # 面向对象的路径工具（支持
 
 # 从项目内模块 raganything_chart 导入常量和核心提取/解析函数
 from raganything_chart import (
-    MODES, PROMPTS, SYSTEM, TABLE_RETRY, VERSION, digest, extract, parse_response, slot_mode,
+    MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
+    parse_response, replay_simple_entities, slot_mode,
 )
 
 
@@ -242,6 +243,8 @@ def offline(work, replay):
 
         if choices:
             rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
+            if mode == "simple":
+                replay_simple_entities(rebuilt, cache["record"].get("entity_extraction"))
             if replay:
                 record.update(rebuilt)
             elif any(rebuilt[field] != record.get(field) for field in ("observations", "extraction")):
@@ -354,7 +357,8 @@ async def run(args, vision):
     (work / "cache").mkdir(parents=True, exist_ok=True)
     config = dict(model=args.model, host=args.host, max_tokens=args.max_tokens,
                   image_format=args.image_format, image_encoder="rgb-v1",
-                  slot_mode=mode, schema=VERSION, prompt=digest([SYSTEM, PROMPTS[mode], TABLE_RETRY]),
+                  slot_mode=mode, schema=VERSION,
+                  prompt=digest([SYSTEM, PROMPTS[mode], TABLE_RETRY, SIMPLE_ENTITIES_PROMPT]),
                   retries=args.retries,
                   root=str(root))
     write(work / "manifest.json", dump(config))

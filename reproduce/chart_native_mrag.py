@@ -11,7 +11,7 @@ from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
-from raganything_chart import image_payload, slot_mode, VERSION
+from raganything_chart import image_payload, SIMPLE_EXTRACTION_VERSION, slot_mode, VERSION
 from reproduce.chart_expand import by_id
 from reproduce.chart_mrag import bind, export, read_corpus, records, save, score
 from reproduce.chart_pipeline import dump, write
@@ -222,6 +222,7 @@ async def run(args):
         [hashlib.sha256(Path(item["img_path"]).read_bytes()).hexdigest()
          for item in corpus.values() if item["type"] == "image"],
         load(Path(__file__).with_name("chart_simple_v3_context.json")),
+        SIMPLE_EXTRACTION_VERSION,
     ]).encode()).hexdigest()
     with sqlite3.connect(args.work / "run.sqlite") as state:
         state.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")

@@ -42,6 +42,34 @@ def build_simple_graph(result, *, namespace, charts, contexts):
             if page not in pages:
                 pages.append(page)
         context = contexts.get(chart_id, {})
+        record = charts.get(chart_id, {})
+        population = (context.get("study_population") or record.get("study_population")
+                      or context.get("population"))
+        if population:
+            population_id = digest([namespace, "subject", label_key(population), None])
+            node = nodes.setdefault(population_id, dict(
+                entity_id=population_id, kind="subject", entity_type="Population",
+                canonical_label=population, scope=None, charts=[],
+            ))
+            if not any(ref["chart_id"] == chart_id and ref["doc_id"] == source.get("doc_id")
+                       for ref in node["charts"]):
+                node["charts"].append(chart_ref)
+            subject_types.setdefault(population_id, set()).add("Population")
+            connect(chart_key, "survey_population", population_id)
+        for name in record.get("chart_context", {}).get("entities", []):
+            key = label_key(name)
+            if not key or (population and key == label_key(population)):
+                continue
+            # Names alone are candidate mentions. Keep their identity document-scoped.
+            scope = source.get("doc_id") or chart_key
+            entity_id = digest([namespace, "chart_entity", key, scope])
+            node = nodes.setdefault(entity_id, dict(
+                entity_id=entity_id, kind="chart_entity", entity_type="Entity",
+                canonical_label=name, scope=scope, charts=[],
+            ))
+            if chart_ref not in node["charts"]:
+                node["charts"].append(chart_ref)
+            connect(chart_key, "mentions_chart_entity", entity_id)
         if topic := context.get("topic"):
             topic_key = label_key(topic)
             topic_id = digest([namespace, "topic", topic_key])
@@ -82,7 +110,7 @@ def build_simple_graph(result, *, namespace, charts, contexts):
         subject_id = relation["subject_id"]
         context = contexts.get(chart_id, {})
         subject_type = context.get("subject_type")
-        if subject_type is None and context.get("population"):
+        if context.get("population"):
             if label_key(context["population"]) == label_key(relation["subject_label"]):
                 subject_type = "Population"
         if subject_type:

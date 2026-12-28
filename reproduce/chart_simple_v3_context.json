@@ -21,6 +21,7 @@
     "survey_period": "Mar-Apr 2023",
     "image_sha256": "6a4677c04f56cb017e8217767eede375fe573868c36dd74e43b7b9eb55717464",
     "metric": "Perceived intensity of conflict between groups",
+    "study_population": "Israeli adults",
     "answers": {
       "Very strong conflicts": "Very strong",
       "Strong conflicts": "Strong"
@@ -82,6 +83,7 @@
   "chart_00003_02.png": {
     "image_sha256": "8814720e2133ab65b8c87e6a59debd6f7447deca0454ac9c7bad4a5c65f3e0a2",
     "population": "Fathers and mothers not employed for pay",
+    "study_population": "Parents ages 18 to 69 with their own children under 18 in the household",
     "metric": "Reported reason for not working for pay",
     "answers": {
       "Taking care of home/family": "Taking care of home/family",
@@ -96,10 +98,12 @@
   "chart_00003_03.png": {
     "image_sha256": "6526ce8c74e02303b71741455e3b34a6271c03669725274b21223a39bb27679b",
     "review_reason": "audited_panel_and_segment_binding_errors",
+    "study_population": "Parents ages 18 to 69 with their own children under 18 in the household",
     "topic": "Parents and paid employment"
   },
   "chart_00003_01.png": {
     "image_sha256": "d24767471f1ffefacd4d4dab82a850e6ce6708b123e7070a9a379d7705392c71",
-    "topic": "Parents and paid employment"
+    "topic": "Parents and paid employment",
+    "study_population": "Parents ages 18 to 69 with their own children under 18 in the household"
   }
 }

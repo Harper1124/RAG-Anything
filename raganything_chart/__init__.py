@@ -44,6 +44,10 @@ Set the top-level boolean incomplete to true if any points are omitted or unread
 """
 PROMPTS = {
     "simple": COMMON + """Return a JSON object with observations (array) and incomplete (boolean).
+You may include chart_context with an entities array of names (strings only).
+Copy explicitly named chart-wide entities from titles, subtitles, or source notes,
+such as the surveyed population, evaluated dataset, or reporting company.
+Keep per-row labels in the observations. Omit unknown names.
 Each observation has exactly these five flat keys. Write compact JSON.
 subject: required text. Copy the row group, full bar heading or line name.
 metric: required short phrase with the measured quantity AND the specific
@@ -78,7 +82,8 @@ Before returning, verify that every observation references a declared series.
 }
 
 TABLE_RETRY = COMMON + """Transcribe compact tables from the image. Return a JSON
-object with panels (nonempty array) and incomplete (boolean).
+object with panels (nonempty array) and incomplete (boolean). You may include
+chart_context with an entities array of explicit chart-wide names (strings only).
 Each panel has metric (short measured topic), unit, time (shared period),
 population, axis ("category" or "time"), columns (ordered text labels),
 and rows (objects with subject and values). Each values array must have
@@ -366,13 +371,68 @@ def expand(chart, series, row, source):
     return normalize_nested(fields, **source)
 
 
-def assertion(s):
+def assertion(s, *, subject=None, study_population=None):
     if isinstance(s["value"], dict):
         return nested_assertion(s)
-    parts = [s["subject"], f"{s['metric']} = {s['value']}", s["qualifiers"]]
+    parts = [subject or s["subject"], f"{s['metric']} = {s['value']}", s["qualifiers"]]
+    if study_population:
+        parts.append(f"Study population: {study_population}")
     if s["visual"]:
         parts.append("Mark: " + s["visual"])
     return " | ".join(filter(None, parts))
+
+
+def apply_simple_chart_context(record, reviewed=None):
+    """Render point assertions from their original slots and chart-wide context."""
+    if record["slot_mode"] != "simple":
+        return
+    from .alignment import label_key
+    from .simple_roles import AGGREGATES, respondent
+
+    reviewed = reviewed or {}
+    context = record.get("chart_context") or {}
+    entities = context.get("entities", []) if isinstance(context, dict) else []
+    if not isinstance(entities, list):
+        entities = []
+    names = {}
+    for entity in entities:
+        if isinstance(entity, str) and entity.strip():
+            names.setdefault(label_key(entity), entity.strip())
+
+    population = reviewed.get("study_population") or reviewed.get("population")
+    if not population:
+        populations = [name for key, name in names.items()
+                       if re.fullmatch(r"[\w .'-]+ (?:adults|adult respondents)", key)]
+        if len(populations) == 1 and any(
+            respondent(row["slots"]["subject"], label_key)
+            or label_key(row["slots"]["subject"]) in AGGREGATES | {label_key(populations[0])}
+            for row in record["observations"]
+        ):
+            population = populations[0]
+    if population:
+        names[label_key(population)] = population
+        record["study_population"] = population
+    else:
+        record.pop("study_population", None)
+    record["chart_context"] = {"entities": list(names.values())}
+
+    for row in record["observations"]:
+        slots = row["slots"]
+        subject = slots["subject"]
+        scope = population
+        if population:
+            group = respondent(subject, label_key)
+            if group and group[0] == "age":
+                subject = f"{population} aged {group[1]}"
+                scope = None
+            elif label_key(subject) == label_key(population):
+                scope = None
+            elif label_key(subject) in AGGREGATES and (
+                reviewed.get("population", population) == population
+            ):
+                subject = population
+                scope = None
+        row["assertion"] = assertion(slots, subject=subject, study_population=scope)
 
 
 def observation_id(chart_id, slots):
@@ -490,9 +550,13 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
         errors.append({"reason": "model reported incomplete coverage"})
     if not rows:
         errors.append({"reason": "no usable observations"})
-    return dict(chart_id=chart_id, schema_version=VERSION, slot_mode=mode,
+    record = dict(chart_id=chart_id, schema_version=VERSION, slot_mode=mode,
                 extraction=native, observations=rows, json_repairs=repairs,
                 errors=errors, status="failed" if not rows else "partial" if errors else "ok")
+    if mode == "simple":
+        record["chart_context"] = native.get("chart_context")
+        apply_simple_chart_context(record)
+    return record
 
 
 async def extract(data, chart_id, vision, context=None, retries=1, log=None,

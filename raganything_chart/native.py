@@ -33,7 +33,10 @@ async def chart_chunk_results(rag, info, chunk_id, chunk):
     record = info["_chart_record"]
     chart_id = record["chart_id"]
     charts = {chart_id: record}
-    contexts = {chart_id: info.get("_chart_context", {})}
+    context = dict(info.get("_chart_context", {}))
+    if record.get("study_population") and not context.get("study_population"):
+        context.setdefault("population", record["study_population"])
+    contexts = {chart_id: context}
     observations = [
         dict(row, chart_id=chart_id, slot_mode=record["slot_mode"], image=record["image"])
         for row in record["observations"]

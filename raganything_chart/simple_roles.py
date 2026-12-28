@@ -45,7 +45,8 @@ def extract_simple_roles(subject, metric, qualifiers, context, normalize):
     population = context.get("population")
     subject_key = normalize(subject)
     metric_key = normalize(metric)
-    known_answers = context.get("answers", {})
+    known_answers = {normalize(label): answer
+                     for label, answer in context.get("answers", {}).items()}
     answer = known_answers.get(metric_key)
     group = respondent(subject, normalize)
 

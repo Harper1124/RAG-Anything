@@ -49,7 +49,8 @@ def graph_paths(relationships, node_sources, chunk_sources):
     for edge in relationships:
         left, right = edge["src_id"], edge["tgt_id"]
         words = {value.strip() for value in edge["keywords"].split(",")}
-        if words & {"about_subject", "measures", "applies_to_group", "has_answer_category"}:
+        if words & {"about_subject", "measures", "applies_to_group", "has_answer_category",
+                    "survey_population", "mentions_chart_entity"}:
             for obs, entity in ((left, right), (right, left)):
                 charts_by_entity[entity].update(node_sources.get(obs, ()))
         if "chart_text_related_entity" in words:
@@ -118,25 +119,30 @@ async def index_corpus(rag, corpus, data):
 async def inventory(storage, chunk_sources):
     graph = storage.chunk_entity_relation_graph
     nodes = await graph.get_all_nodes()
+    observations = {node["id"] for node in nodes if node["entity_type"].casefold() == "observation"}
     node_sources = {
         node["id"]: sorted({chunk_sources[key] for key in (node.get("source_id") or "").split("<SEP>")
                             if key in chunk_sources and chunk_sources[key].startswith("chart_")})
-        for node in nodes if node["entity_type"].casefold() == "observation"
+        for node in nodes if node["id"] in observations or node["entity_type"].casefold() == "chart"
     }
     edges = [dict(edge, src_id=edge["source"], tgt_id=edge["target"])
              for edge in await graph.get_all_edges()]
     result = graph_paths(edges, node_sources, chunk_sources)
     pairs = {pair for ids in result["shared_entities"].values() for pair in combinations(ids, 2)}
     shared_observation_edges = sum(
-        (edge["src_id"] in node_sources and edge["tgt_id"] in result["shared_entities"])
-        or (edge["tgt_id"] in node_sources and edge["src_id"] in result["shared_entities"])
+        (edge["src_id"] in observations and edge["tgt_id"] in result["shared_entities"])
+        or (edge["tgt_id"] in observations and edge["src_id"] in result["shared_entities"])
         for edge in edges
     )
     result.update(charts=sum(key.startswith("chart_") for key in chunk_sources.values()),
                   paragraphs=sum(key.startswith("paragraph_") for key in chunk_sources.values()),
-                  observations=len(node_sources), shared_entity_count=len(result["shared_entities"]),
+                  observations=len(observations), shared_entity_count=len(result["shared_entities"]),
                   shared_observation_edges=shared_observation_edges,
-                  charts_with_observations=sorted({key for keys in node_sources.values() for key in keys}),
+                  survey_population_edges=sum(
+                      "survey_population" in {x.strip() for x in edge["keywords"].split(",")}
+                      for edge in edges
+                  ),
+                  charts_with_observations=sorted({key for obs in observations for key in node_sources[obs]}),
                   connected_chart_pairs=[list(pair) for pair in sorted(pairs)],
                   text_bridge_count=len(result["text_bridges"]))
     return result, node_sources

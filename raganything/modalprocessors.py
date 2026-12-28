@@ -1144,11 +1144,13 @@ class ChartModalProcessor(ImageModalProcessor):
     ):
         import os
         import tempfile
-        from raganything_chart import digest
+        from raganything_chart import apply_simple_chart_context, digest
 
         try:
             item = json.loads(modal_content) if isinstance(modal_content, str) else modal_content
             record = await self.parse_chart(item, item_info)
+            reviewed = item.get("chart_context") or {}
+            apply_simple_chart_context(record, reviewed)
             target = Path(self.lightrag.working_dir) / "chart_records" / record["slot_mode"]
             target.mkdir(parents=True, exist_ok=True)
             chart_key = digest([record["doc_id"], record["chart_id"]])
@@ -1163,6 +1165,7 @@ class ChartModalProcessor(ImageModalProcessor):
             name = entity_name or f"Chart:{chart_key}"
             description = "\n".join(
                 [f"Chart: {record['chart_id']} ({chart_key})"]
+                + [f"Chart entity: {name}" for name in record.get("chart_context", {}).get("entities", [])]
                 + [row["assertion"] for row in record["observations"]]
             )
             return description, {
@@ -1172,7 +1175,7 @@ class ChartModalProcessor(ImageModalProcessor):
                 "chart_id": record["chart_id"],
                 "chart_status": record["status"],
                 "_chart_record": record,
-                "_chart_context": item.get("chart_context") or {},
+                "_chart_context": reviewed,
             }
         except Exception as exc:
             logger.warning(f"Chart extraction failed, using image description: {exc}")

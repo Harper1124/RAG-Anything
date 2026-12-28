@@ -59,8 +59,10 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
         async def vision(prompt, **kwargs):
             context = json.loads(prompt.split("Context: ", 1)[1])
             transit = context["image_caption"] == ["transit"]
-            return json.dumps(dict(incomplete=False, observations=[dict(
-                subject="Canadian adults", metric="Support for public transit" if transit
+            return json.dumps(dict(incomplete=False, chart_context={"entities": ["Canadian adults"]},
+                                   observations=[dict(
+                subject="30-49" if transit else "Ages 50+",
+                metric="Support for public transit" if transit
                 else "Support for public parks", qualifiers="2024", visual="first bar",
                 value="63%" if transit else "52%",
             )]))
@@ -92,7 +94,6 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             blocks.append(dict(
                 type="image", is_chart=True, img_path=str(image), chart_id=topic,
                 image_caption=[topic], page_idx=len(blocks),
-                chart_context={"population": "Canadian adults", "subject_type": "Population"},
             ))
         atexit.unregister(rag.close)
         if individual:
@@ -141,6 +142,8 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
                            if str(root / f"{topic}.png") in chunk["content"])
             self.assertIn(f"{percent}%", chunk["content"])
             self.assertIn(f"{percent}%", observation.properties["description"])
+            age = "50+" if percent == 52 else "30-49"
+            self.assertIn(f"Canadian adults aged {age}", observation.properties["description"])
             self.assertTrue(await graph.has_edge(bridged[0], observation.id))
         self.assertEqual(len(image_sources), 2)
         self.assertEqual({n.properties["source_id"] for n in charts}, image_sources)

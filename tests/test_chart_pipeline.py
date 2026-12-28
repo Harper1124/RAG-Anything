@@ -298,6 +298,9 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             vision = AsyncMock(side_effect=[bad, raw])
             record = await extract(PNG, "A", vision, mode=mode)
             self.assertIn(TABLE_RETRY, vision.await_args.args[0])
+            self.assertEqual(record.pop("vlm_attempts"), [bad, raw])
+            self.assertEqual(record.pop("selected_vlm_attempt"), 1)
+            record.pop("visual_checks")
             self.assertEqual(record, parse_response(raw, "A", mode=mode))
             self.assertEqual(record["status"], "ok")
             rows = record["observations"]
@@ -335,14 +338,14 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         conflict = "Religious and non-religious people"
         groups = {
             conflict: [55, 60, 67],
-            "Arab Israelis and Jewish Israelis": [66, 70, 80],
-            "People who support different political parties": [51, 56, 63],
+            "Arab Israelis and Jewish Israelis": [70, 66, 80],
+            "People who support different political parties": [56, 51, 63],
             "People on the political left and right": [74, 74, 75],
         }
         housing = {
             "Total": [42, 57], "Urban": [57, 42], "Suburban": [43, 56], "Rural": [25, 74],
             "White": [39, 60], "Black": [45, 54], "Hispanic": [48, 51], "Asian*": [62, 37],
-            "Ages 18-29": [55, 45], "Ages 30-49": [38, 61], "Ages 50-64": [35, 63], "65+": [45, 55],
+            "Ages 18-29": [55, 45], "Ages 30-49": [38, 61], "Ages 50-64": [35, 63], "65+": [43, 55],
             "Postgrad": [54, 45], "College grad": [47, 53], "Some college": [37, 62],
             "HS or less": [39, 60], "Rep/Lean Rep": [27, 72], "Conserv": [22, 77],
             "Mod/Lib": [36, 63], "Dem/Lean Dem": [56, 43], "Cons/Mod": [49, 51], "Liberal": [65, 35],
@@ -377,6 +380,113 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Israeli adults aged 50+", result["observations"][0]["assertion"])
                     self.assertIn("Israeli adults aged 30-49", result["observations"][1]["assertion"])
                     self.assertIn(conflict, result["observations"][0]["slots"]["qualifiers"])
+
+                if axis == "group":
+                    initial = [dict(subject=row, metric=f"{metric} among {column}", value=f"{value}%",
+                                    visual="dot", qualifiers=None)
+                               for row, cells in values.items() for column, value in zip(columns, cells)]
+                    initial[3]["value"], initial[4]["value"] = initial[4]["value"], initial[3]["value"]
+                    initial[6]["value"], initial[7]["value"] = initial[7]["value"], initial[6]["value"]
+                    initial[-2]["value"] = initial.pop()["value"]
+                else:
+                    columns = ["Smaller and closer to each other, but schools, stores and restaurants are within walking distance",
+                               "Larger and farther apart, but schools, stores and restaurants are several miles away"]
+                    initial = [dict(subject=row, metric=option, value=f"{value}%", visual="bar", qualifiers=None)
+                               for row, cells in values.items() for option, value in zip(columns, cells)]
+                initial_raw = json.dumps(dict(observations=initial, incomplete=False,
+                                              chart_context={"entities": cases[0][4] if axis == "group" else list(values)}))
+                probe = Path(__file__).resolve().parents[1] / "exp/chart_simple_cell_probe" / chart_id / "cache"
+                if cached := next(probe.glob("*.json"), None):
+                    initial_raw = json.loads(cached.read_text(encoding="utf-8"))["raw"][0]
+                replies = [initial_raw, json.dumps(table), json.dumps(metadata)] if axis == "group" else [
+                    initial_raw, json.dumps(metadata)]
+                vision = AsyncMock(side_effect=replies)
+
+                async def map_roles(prompt, **kwargs):
+                    evidence = json.loads(prompt)
+                    self.assertEqual(evidence["chart_entities"], [population])
+                    self.assertNotIn("data:image", prompt)
+                    mapped = {}
+                    for obs_id, point in evidence["points"].items():
+                        if axis == "group":
+                            mapped[obs_id] = dict(metric=point["metric"], respondent_group=point["subject"],
+                                                  evaluation_target=point["visual"].split(" / ")[0], answer_option=None)
+                        else:
+                            mapped[obs_id] = dict(metric=None, evaluation_target=None, answer_option=point["metric"],
+                                                  respondent_group=None if point["subject"] == "Total" else point["subject"])
+                    return json.dumps(dict(population=population, roles=mapped))
+
+                text_model = AsyncMock(side_effect=map_roles)
+                image = probe.parents[2].parent / "data/chart-mrag/chart-mrag-00001-00003/images" / (chart_id + ".png")
+                result = await extract(image.read_bytes() if image.is_file() else PNG, chart_id, vision,
+                                       mode="simple", image_format="jpeg", text_model=text_model)
+                self.assertEqual(vision.await_count, len(replies))
+                text_model.assert_awaited_once()
+                self.assertEqual(result["status"], "ok", result["errors"])
+                self.assertEqual(result["chart_context"]["entities"], [population])
+                self.assertEqual(result["model_study_population"], population)
+                self.assertEqual(result["vlm_attempts"], replies[:-1])
+                self.assertTrue(result["visual_checks"][0]["entity_checks"])
+                if axis == "group":
+                    self.assertIn("possible missing legend cells", vision.await_args_list[1].args[0])
+                    points = {(r["roles"]["evaluation_target"], r["roles"]["respondent_group"], r["slots"]["value"])
+                              for r in result["observations"]}
+                    self.assertEqual(points, {(row, col, f"{value}%") for row, cells in values.items()
+                                              for col, value in zip(columns, cells)})
+                    for row, age, percent in zip(result["observations"], ("50+", "30-49"), (55, 60)):
+                        self.assertIn(f"Israeli adults aged {age}", row["assertion"])
+                        self.assertIn(f"= {percent}%", row["assertion"])
+                        self.assertIn(conflict, row["assertion"])
+                else:
+                    points = {((r["roles"]["respondent_group"] or "Total").removeprefix("Ages "),
+                               r["roles"]["answer_option"], r["slots"]["value"])
+                              for r in result["observations"]}
+                    self.assertEqual(points, {(row.removeprefix("Ages "), col, f"{value}%") for row, cells in values.items()
+                                              for col, value in zip(columns, cells)})
+                    before = parse_response(initial_raw, chart_id)["observations"]
+                    self.assertEqual([(r["obs_id"], r["slots"]) for r in before],
+                                     [(r["obs_id"], r["slots"]) for r in result["observations"]])
+
+    async def test_role_replay_rejects_changed_value_and_unseen_group(self):
+        args = self.setup_paths()
+        args.text_model = "mock-text"
+        rows = [dict(ROW, subject="Religious and non-religious people", metric=f"Strong conflicts among {age}",
+                     value=value, qualifiers="2023", visual=f"Dot {age}")
+                for age, value in (("50+", "55%"), ("30-49", "60%"), ("18-29", "67%"))]
+        raw = json.dumps(dict(chart_context={"entities": ["Israeli adults"]}, observations=rows))
+
+        async def map_roles(prompt, **kwargs):
+            points = json.loads(prompt)["points"]
+            roles = {obs_id: dict(metric="Strong conflicts", respondent_group=age,
+                                  evaluation_target=point["subject"], answer_option=None)
+                     for (obs_id, point), age in zip(points.items(), ("50+", "30-49", "18-29"))}
+            ids = list(roles)
+            roles[ids[1]]["value"] = "99%"
+            roles[ids[2]]["respondent_group"] = "65+"
+            return json.dumps(dict(population="Israeli adults", roles=roles))
+
+        vision, text = AsyncMock(return_value=raw), AsyncMock(side_effect=map_roles)
+        self.assertEqual(await run(args, vision, text), 0)
+        self.assertEqual(offline(args.work, True), 0)
+        self.assertEqual(offline(args.work, False), 0)
+        chart = json.loads((args.work / "charts.jsonl").read_text(encoding="utf-8"))
+        first, second, third = chart["observations"]
+        self.assertEqual(chart["status"], "partial")
+        self.assertEqual(first["role_status"], "resolved")
+        self.assertIn("Israeli adults aged 50+", first["assertion"])
+        self.assertIn("2023", first["assertion"])
+        before = parse_response(raw, "a.png")["observations"]
+        for original, held in zip(before[1:], (second, third)):
+            self.assertEqual(held["role_status"], "needs_review")
+            self.assertEqual({k: held[k] for k in original}, original)
+
+        missing_population = json.dumps(dict(chart_context={"entities": ["50+"]}, observations=rows))
+        metadata = json.dumps(dict(chart_context={"entities": ["50+"]}))
+        vision = AsyncMock(side_effect=[missing_population, metadata])
+        result = await extract(PNG, "a.png", vision, text_model=text)
+        self.assertNotIn("study_population", result)
+        self.assertTrue(all(row["role_status"] == "needs_review" for row in result["observations"]))
+        self.assertIn("population lacks chart-wide evidence", [e["reason"] for e in result["errors"]])
 
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()
@@ -415,22 +525,36 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         import openai
 
         args = self.setup_paths()
+        args.text_model = "mock-text"
+        models = []
 
         def handler(request):
             body = json.loads(request.content)
-            self.assertEqual(body["model"], args.model)
-            url = body["messages"][1]["content"][1]["image_url"]["url"]
-            self.assertTrue(url.startswith("data:image/png;base64,"))
+            models.append(body["model"])
+            content = body["messages"][1]["content"]
+            if body["model"] == args.text_model:
+                self.assertIsInstance(content, str)
+                evidence = json.loads(content)
+                obs_id = next(iter(evidence["points"]))
+                reply = json.dumps(dict(population=None, roles={obs_id: dict(
+                    metric=ROW["metric"], respondent_group=None, evaluation_target=ROW["subject"], answer_option=None,
+                )}))
+            else:
+                url = content[1]["image_url"]["url"]
+                self.assertTrue(url.startswith("data:image/png;base64,"))
+                reply = response(ROW)
             return httpx.Response(200, json={
                 "id": "test", "object": "chat.completion", "created": 1, "model": "mock",
                 "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": response(ROW)}}],
+                             "message": {"role": "assistant", "content": reply}}],
             })
 
         client = openai.AsyncOpenAI(api_key="mock", base_url=args.host,
                                     http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
         with patch("openai.AsyncOpenAI", return_value=client):
             self.assertEqual(await online(args), 0)
+        self.assertEqual(models, [args.model, args.text_model])
+        self.assertEqual(offline(args.work, False), 0)
 
     @unittest.skipUnless(importlib.util.find_spec("lightrag"), "requires RAG-Anything dependencies")
     async def test_rag_processor(self):
@@ -445,7 +569,11 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         processor = ChartModalProcessor.__new__(ChartModalProcessor)
         processor.lightrag = SimpleNamespace(working_dir=args.work)
         processor.modal_caption_func = AsyncMock(return_value=response(ROW))
-        item = {"type": "image", "img_path": str(image), "is_chart": True}
+        obs_id = parse_response(response(ROW), "test", doc_id="A")["observations"][0]["obs_id"]
+        processor.llm_model_func = AsyncMock(return_value=json.dumps(dict(population=None, roles={obs_id: dict(
+            metric=ROW["metric"], respondent_group=None, evaluation_target=ROW["subject"], answer_option=None,
+        )})))
+        item = {"type": "image", "img_path": str(image), "is_chart": True, "chart_id": "test"}
         registry = {"image": object(), "chart": processor}
         self.assertIs(get_processor_for_type(registry, "image", item), processor)
         self.assertIs(get_processor_for_type(registry, "image", {}), registry["image"])

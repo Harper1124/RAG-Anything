@@ -1121,12 +1121,13 @@ class ChartModalProcessor(ImageModalProcessor):
                         "img_footnote", "_section_path", "_neighbor_text")
             if item.get(key)
         }
+        raw = []
         try:
             image_data = path.read_bytes()
             record = await extract(
                 image_data, chart_id, self.modal_caption_func, context=context,
                 doc_id=info.get("doc_id"), page_idx=info.get("page_idx"), mode=mode,
-                image_format="jpeg",
+                image_format="jpeg", text_model=self.llm_model_func, log=raw,
             )
             record["sha256"] = hashlib.sha256(image_data).hexdigest()
         except (ValueError, OSError) as exc:
@@ -1134,7 +1135,7 @@ class ChartModalProcessor(ImageModalProcessor):
 
             record = dict(
                 chart_id=chart_id, schema_version=VERSION, status="failed", slot_mode=mode,
-                observations=[], errors=[{"reason": str(exc)}],
+                observations=[], errors=[{"reason": str(exc)}], vlm_attempts=raw,
             )
         record.update(image=str(path), doc_id=info.get("doc_id"), page=info.get("page_idx"))
         return record
@@ -1150,6 +1151,8 @@ class ChartModalProcessor(ImageModalProcessor):
             item = json.loads(modal_content) if isinstance(modal_content, str) else modal_content
             record = await self.parse_chart(item, item_info)
             reviewed = item.get("chart_context") or {}
+            if reviewed:
+                record["reviewed_context"] = reviewed
             apply_simple_chart_context(record, reviewed)
             target = Path(self.lightrag.working_dir) / "chart_records" / record["slot_mode"]
             target.mkdir(parents=True, exist_ok=True)

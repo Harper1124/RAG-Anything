@@ -5,9 +5,9 @@ import unicodedata
 from collections import defaultdict
 
 from . import MODES, digest
-from .simple_roles import extract_simple_roles
+from .simple_roles import extract_simple_roles, respondent
 
-KINDS = ("subject", "metric", "answer_category", "respondent_group")
+KINDS = ("subject", "metric", "answer_category", "respondent_group", "evaluation_target")
 GENERIC_SUBJECT = re.compile(
     r"(?:total\b.*|all|overall|others?|unknown|group\s*\d*|"
     r"(?:urban|suburban|rural)(?: residents?)?|"
@@ -113,11 +113,27 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
             assertion=required_text(row["assertion"], "assertion"),
         )
         relation_id = digest([chart_key, mode, obs_id])
-        answer, groups = None, []
+        answer, groups, evaluation_target = None, [], None
         context = contexts.get(chart_id, {}) if mode == "simple" else {}
         reviewed = row.get("reviewed_roles")
         if mode == "simple":
-            if reviewed is None:
+            roles = row.get("roles")
+            if reviewed is None and roles:
+                population = chart.get("model_study_population")
+                evaluation_target = roles["evaluation_target"]
+                subject = population or evaluation_target
+                metric = context.get("metric") or roles["metric"] or roles["answer_option"]
+                answer = roles["answer_option"]
+                if answer and context.get("answers"):
+                    answers = {label_key(key): value for key, value in context["answers"].items()}
+                    answer = answers.get(label_key(answer), answer)
+                if group := roles["respondent_group"]:
+                    groups = [respondent(group, label_key) or ("subgroup", group)]
+                provenance["extraction_origin"] = "text_role_mapping"
+                errors = [context["review_reason"]] if context.get("review_reason") else []
+            elif reviewed is None and row.get("role_status") == "needs_review":
+                errors = ["text_roles_need_review"]
+            elif reviewed is None:
                 subject, metric, answer, groups, errors = extract_simple_roles(
                     subject, metric, slots["qualifiers"], context, label_key,
                 )
@@ -155,9 +171,12 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
         specs = [("subject", subject, None), ("metric", metric, None)]
         if answer:
             specs.append(("answer_category", answer, None))
+        if evaluation_target and evaluation_target != subject:
+            specs.append(("evaluation_target", evaluation_target, None))
         specs.extend(("respondent_group", label, dimension) for dimension, label in groups)
         group_refs = []
         answer_id = None
+        evaluation_target_id = None
         for kind, label, dimension in specs:
             normalized = label_key(label)
             rule = kind, chart_id, normalized
@@ -181,7 +200,7 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
             if kind == "answer_category":
                 scope = endpoints[1]
             elif kind == "respondent_group":
-                group_scope = (context.get("group_scope") or context.get("population")
+                group_scope = (context.get("group_scope") or chart.get("model_study_population") or context.get("population")
                                or (subject if reviewed is not None else None))
                 scope = [dimension, label_key(group_scope) if group_scope else (
                     None if method == "reviewed_alias" else chart_key
@@ -202,6 +221,8 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
                 answer_id = entity_id
             elif kind == "respondent_group":
                 group_refs.append(dict(entity_id=entity_id, dimension=dimension, label=label))
+            elif kind == "evaluation_target":
+                evaluation_target_id = entity_id
 
         relation = dict(
             relation_id=relation_id, predicate="measured_as",
@@ -213,6 +234,8 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
             relation.update(answer_category=answer, answer_category_id=answer_id,
                             respondent_groups=group_refs, subject_slot=slots["subject"],
                             context_applied=bool(context))
+            if evaluation_target_id:
+                relation["evaluation_target_id"] = evaluation_target_id
         if relation_id in unresolved or relations.get(relation_id, relation) != relation:
             raise ValueError(f"conflicting observations for {chart_id}, {obs_id}")
         relations[relation_id] = relation

@@ -28,8 +28,9 @@ from pathlib import Path                  # 面向对象的路径工具（支持
 # 从项目内模块 raganything_chart 导入常量和核心提取/解析函数
 from raganything_chart import (
     MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
-    parse_response, replay_simple_entities, slot_mode,
+    parse_response, replay_simple_entities, replay_simple_roles, SIMPLE_EXTRACTION_VERSION, slot_mode,
 )
+from raganything_chart.simple_roles import ROLE_SYSTEM
 
 
 def write(path, data):
@@ -235,7 +236,10 @@ def offline(work, replay):
 
         choices = []
         parse_errors = []
-        for raw in cache["raw"]:
+        saved = cache["record"]
+        selected = saved.get("selected_vlm_attempt")
+        raw_attempts = cache["raw"] if selected is None else [cache["raw"][selected]]
+        for raw in raw_attempts:
             try:
                 choices.append(parse_response(raw, key, mode=mode))
             except ValueError as exc:
@@ -244,10 +248,14 @@ def offline(work, replay):
         if choices:
             rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
             if mode == "simple":
-                replay_simple_entities(rebuilt, cache["record"].get("entity_extraction"))
+                replay_simple_entities(rebuilt, saved.get("entity_extraction"))
+                if "role_extraction" in saved:
+                    replay_simple_roles(rebuilt, saved["role_extraction"])
             if replay:
                 record.update(rebuilt)
-            elif any(rebuilt[field] != record.get(field) for field in ("observations", "extraction")):
+            elif any(rebuilt.get(field) != record.get(field) for field in (
+                    "observations", "extraction", "role_extraction", "chart_context", "model_study_population"
+            )):
                 raise ValueError(f"Invalid assertion in {key}")
         elif record["observations"]:
             raise ValueError(f"Missing raw response for {key}")
@@ -319,7 +327,7 @@ def compare(work, other):
     return 0
 
 
-async def run(args, vision):
+async def run(args, vision, text_model=None):
     """核心异步提取流程：扫描图片、写入 manifest、复用缓存或调用视觉模型提取并导出结果。
 
     参数:
@@ -361,6 +369,10 @@ async def run(args, vision):
                   prompt=digest([SYSTEM, PROMPTS[mode], TABLE_RETRY, SIMPLE_ENTITIES_PROMPT]),
                   retries=args.retries,
                   root=str(root))
+    if mode == "simple":
+        config["extraction_version"] = SIMPLE_EXTRACTION_VERSION
+    if mode == "simple" and text_model is not None:
+        config.update(text_model=args.text_model, role_prompt=digest(ROLE_SYSTEM))
     write(work / "manifest.json", dump(config))
 
     records = []
@@ -381,7 +393,7 @@ async def run(args, vision):
         if record is None:
             try:
                 record = await extract(data, key, vision, retries=args.retries, log=raw,
-                                       image_format=args.image_format, mode=mode)
+                                       image_format=args.image_format, mode=mode, text_model=text_model)
             except Exception as exc:
                 # 捕获单张图片的异常并记为 failed，避免中断整批提取任务
                 record = dict(schema_version=VERSION, chart_id=key, slot_mode=mode, status="failed",
@@ -411,10 +423,9 @@ async def online(args):
 
     async with AsyncOpenAI(base_url=args.host, api_key=os.getenv("LLM_BINDING_API_KEY") or "EMPTY",
                            timeout=180, max_retries=1) as client:
-        async def vision(prompt, *, messages):
-            """调用聊天补全接口发送图文消息，并显式标记被截断的响应。"""
+        async def complete(model, messages, temperature=0):
             reply = await client.chat.completions.create(
-                model=args.model, messages=messages, temperature=0,
+                model=model, messages=messages, temperature=temperature,
                 max_tokens=args.max_tokens,
             )
             choice = reply.choices[0]
@@ -424,7 +435,14 @@ async def online(args):
                 return (choice.message.content or "") + "\n[truncated: increase --max-tokens]"
             return choice.message.content
 
-        return await run(args, vision)
+        async def vision(prompt, *, messages):
+            return await complete(args.model, messages)
+
+        async def text_model(prompt, *, system_prompt, temperature):
+            return await complete(args.text_model, [dict(role="system", content=system_prompt),
+                                                    dict(role="user", content=prompt)], temperature)
+
+        return await run(args, vision, text_model if getattr(args, "text_model", None) else None)
 
 
 def main():
@@ -453,6 +471,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
     parser.add_argument("--model", default=os.getenv("VISION_MODEL"))
+    parser.add_argument("--text-model", default=os.getenv("LLM_MODEL"), help="Text LLM for Simple role mapping")
     parser.add_argument("--host", default=os.getenv("LLM_BINDING_HOST"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--slot-mode", choices=MODES, help="Override CHART_SLOT_MODE for extract")
@@ -474,6 +493,8 @@ def main():
         return offline(args.work, args.stage == "replay")
     if not args.data or not args.host or not args.model:
         parser.error("extract requires --data, --host and --model (or LLM_BINDING_HOST and VISION_MODEL)")
+    if slot_mode(args.slot_mode) == "simple" and not args.text_model:
+        parser.error("Simple extract requires --text-model or LLM_MODEL")
     if args.retries < 0 or args.max_tokens < 1 or (args.limit is not None and args.limit < 1):
         parser.error("Invalid retries, max-tokens or limit")
     return asyncio.run(online(args))

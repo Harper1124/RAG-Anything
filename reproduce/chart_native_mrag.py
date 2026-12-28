@@ -45,14 +45,17 @@ def source_ids(row, corpus):
 def graph_paths(relationships, node_sources, chunk_sources):
     """Collect source-backed shared entities and bridges in the supplied edges."""
     charts_by_entity = defaultdict(set)
+    charts_by_population = defaultdict(set)
     bridges = []
     for edge in relationships:
         left, right = edge["src_id"], edge["tgt_id"]
         words = {value.strip() for value in edge["keywords"].split(",")}
         if words & {"about_subject", "measures", "applies_to_group", "has_answer_category",
-                    "survey_population", "mentions_chart_entity"}:
+                    "survey_population", "mentions_chart_entity", "evaluates"}:
             for obs, entity in ((left, right), (right, left)):
                 charts_by_entity[entity].update(node_sources.get(obs, ()))
+                if "survey_population" in words:
+                    charts_by_population[entity].update(node_sources.get(obs, ()))
         if "chart_text_related_entity" in words:
             bridges.append((left, right, edge["source_id"]))
     shared = {key: sorted(ids) for key, ids in charts_by_entity.items() if len(ids) > 1}
@@ -63,13 +66,13 @@ def graph_paths(relationships, node_sources, chunk_sources):
         charts = charts_by_entity[left] | charts_by_entity[right]
         linked.append(dict(endpoints=sorted([left, right]), charts=sorted(charts),
                            paragraphs=sorted(paragraphs)))
-    return dict(shared_entities=shared, text_bridges=linked)
+    shared_populations = {key: sorted(ids) for key, ids in charts_by_population.items() if len(ids) > 1}
+    return dict(shared_entities=shared, shared_populations=shared_populations, text_bridges=linked)
 
 
-async def index_corpus(rag, corpus, data):
+async def index_corpus(rag, corpus, data, chart_context):
     # The middle numeric component identifies the Chart-MRAG source document.
     documents = defaultdict(list)
-    chart_context = load(Path(__file__).with_name("chart_simple_v3_context.json"))
     for key, item in corpus.items():
         documents[key.split("_")[1]].append(key)
     for document, keys in sorted(documents.items()):
@@ -137,6 +140,7 @@ async def inventory(storage, chunk_sources):
     result.update(charts=sum(key.startswith("chart_") for key in chunk_sources.values()),
                   paragraphs=sum(key.startswith("paragraph_") for key in chunk_sources.values()),
                   observations=len(observations), shared_entity_count=len(result["shared_entities"]),
+                  shared_population_count=len(result["shared_populations"]),
                   shared_observation_edges=shared_observation_edges,
                   survey_population_edges=sum(
                       "survey_population" in {x.strip() for x in edge["keywords"].split(",")}
@@ -165,6 +169,10 @@ async def retrieve_native(rag, question, corpus, chunk_sources, node_sources):
     paths["selected_shared_entities"] = {
         key: sorted(set(ids) & set(charts))
         for key, ids in paths["shared_entities"].items() if len(set(ids) & set(charts)) >= 2
+    }
+    paths["selected_shared_populations"] = {
+        key: sorted(set(ids) & set(charts))
+        for key, ids in paths["shared_populations"].items() if len(set(ids) & set(charts)) >= 2
     }
     paths["selected_text_bridges"] = [
         bridge for bridge in paths["text_bridges"]
@@ -218,10 +226,11 @@ async def run(args):
     host, key = os.environ["LLM_BINDING_HOST"], os.environ["LLM_BINDING_API_KEY"]
     embed_host = os.getenv("EMBEDDING_BINDING_HOST") or host
     models = {name: os.environ[name] for name in ("LLM_MODEL", "VISION_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIM")}
+    chart_context = load(Path(__file__).with_name("chart_simple_v3_context.json")) if args.reviewed_context else {}
     fingerprint = hashlib.sha256(dump([corpus, refs, frozen, SYSTEM,
         [hashlib.sha256(Path(item["img_path"]).read_bytes()).hexdigest()
          for item in corpus.values() if item["type"] == "image"],
-        load(Path(__file__).with_name("chart_simple_v3_context.json")),
+        chart_context, args.reviewed_context,
         SIMPLE_EXTRACTION_VERSION,
     ]).encode()).hexdigest()
     with sqlite3.connect(args.work / "run.sqlite") as state:
@@ -231,8 +240,9 @@ async def run(args):
                           os.getenv("EMBEDDING_BINDING_API_KEY") or key, embed_host)
     rag.config.enable_chart_processing = True
     try:
-        chunk_sources = await index_corpus(rag, corpus, args.data)
+        chunk_sources = await index_corpus(rag, corpus, args.data, chart_context)
         graphs, node_sources = await inventory(rag.lightrag, chunk_sources)
+        graphs["context_mode"] = "reviewed" if args.reviewed_context else "model_only"
         write(args.work / "graph.json", json.dumps(graphs, ensure_ascii=False, indent=2) + "\n")
         print(f"Indexed {len(chunk_sources)} chunks. See {args.work / 'graph.json'}", flush=True)
         images = {}
@@ -300,6 +310,7 @@ def main():
     for option in ("data", "work", "bm25", "fusion"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--limit", type=int, help="answer and score the first N complete questions")
+    parser.add_argument("--reviewed-context", action="store_true", help="Add audited chart context during indexing")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")

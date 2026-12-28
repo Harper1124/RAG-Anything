@@ -46,6 +46,16 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             return np.tile([1.0, 0.0, 0.0, 0.0], (len(texts), 1))
 
         async def text_model(prompt, **kwargs):
+            from raganything_chart.simple_roles import ROLE_SYSTEM
+
+            if kwargs.get("system_prompt") == ROLE_SYSTEM:
+                evidence = json.loads(prompt)
+                self.assertEqual(evidence["chart_entities"], ["Canadian adults"])
+                return json.dumps(dict(population="Canadian adults", roles={
+                    obs_id: dict(metric=point["metric"], respondent_group=point["subject"],
+                                 evaluation_target=None, answer_option=None)
+                    for obs_id, point in evidence["points"].items()
+                }))
             if kwargs.get("keyword_extraction") or "high_level_keywords" in prompt:
                 return json.dumps(dict(high_level_keywords=["Community survey"],
                                        low_level_keywords=["Canadian adults"]))
@@ -173,6 +183,8 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             chunk_sources[chunk_id] = f"chart_00001_0{number}"
         counts, observation_sources = await inventory(storage, chunk_sources)
         self.assertEqual(counts["shared_entity_count"], 1)
+        self.assertEqual(len(counts["shared_populations"]), 1)
+        self.assertEqual(counts["survey_population_edges"], 2)
         self.assertEqual(counts["text_bridge_count"], 1)
         chart_ids, paragraph_ids, paths = await retrieve_native(
             rag, "What does the survey say about Canadian adults?",
@@ -182,4 +194,5 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(set(chart_ids + paragraph_ids), set(chunk_sources.values()))
         self.assertEqual(len(paths["selected_shared_entities"]), 1)
+        self.assertEqual(len(paths["selected_shared_populations"]), 1)
         self.assertEqual(len(paths["selected_text_bridges"]), 1)

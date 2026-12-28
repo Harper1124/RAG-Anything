@@ -8,6 +8,7 @@ ENTITY_TYPES = {
     "metric": "Metric",
     "answer_category": "AnswerCategory",
     "respondent_group": "Population",
+    "evaluation_target": "ComparisonTarget",
 }
 
 
@@ -119,6 +120,8 @@ def build_simple_graph(result, *, namespace, charts, contexts):
         connect(observation_id, "measures", relation["metric_id"])
         if answer_id := relation.get("answer_category_id"):
             connect(observation_id, "has_answer_category", answer_id)
+        if target_id := relation.get("evaluation_target_id"):
+            connect(observation_id, "evaluates", target_id)
         for group in relation.get("respondent_groups", []):
             connect(observation_id, "applies_to_group", group["entity_id"])
 

@@ -486,10 +486,30 @@ async def run(args, vision, text_model=None):
         record = None
         # 如果已有缓存且未指定 --force，则按状态决定是否直接复用（跳过重复请求）
         if cache.exists() and not args.force:
-            old = json.loads(cache.read_text(encoding="utf-8"))["record"]
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            old = cached["record"]
             if old["status"] == "ok" or (
                     old["status"] == "partial" and not args.retry_partial):
                 record = old
+            elif (mode == "simple" and not reuse and text_model is None and old["status"] == "failed"
+                  and old["chart_id"] == key and old["sha256"] == sha):
+                # A previous parser may have rejected a complete compressed line.
+                for index, attempt in enumerate(cached["raw"]):
+                    try:
+                        rebuilt = parse_response(attempt, key, mode=mode)
+                    except ValueError:
+                        continue
+                    if rebuilt["status"] != "ok" or not rebuilt.get("year_expansions"):
+                        continue
+                    rebuilt.update(selected_vlm_attempt=index, vlm_attempts=cached["raw"],
+                                   visual_checks=old.get("visual_checks", []),
+                                   image=str(path), sha256=sha, cache=rel)
+                    await enrich_simple(rebuilt, data, vision, None, args.image_format,
+                                        render_mode=config["assertion_mode"], cached_metadata=old)
+                    record = rebuilt
+                    write(cache, dump(dict(record=record, raw=cached["raw"])))
+                    print(f"Recovered {len(record['observations'])} points from cached attempt {index}: {key}")
+                    break
         if record is None:
             try:
                 if reuse:

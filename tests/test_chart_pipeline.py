@@ -648,6 +648,72 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                                max_tokens=4096, host="https://mock.invalid/v1",
                                force=False, retry_partial=False, retries=0, image_format="auto")
 
+    async def test_compressed_line_cache_recovery_and_rendering(self):
+        from raganything_chart.native import chart_chunk_results
+        from reproduce.chart_pipeline import cached_charts
+
+        args = self.setup_paths()
+        args.assertion_mode = "structured"
+        years = ["1989", "2000", "2010", "2021"]
+        series = {"MOTHERS": [28, 23, 29, 26], "ALL PARENTS": [17, 15, 20, 18], "FATHERS": [4, 5, 9, 7]}
+        lines = [dict(subject=name, metric=f"% of {name.lower()} who are not employed for pay",
+                      qualifiers=", ".join(years), visual="", value=", ".join(f"{v}%" for v in values))
+                 for name, values in series.items()]
+        raw = json.dumps(dict(observations=lines, incomplete=False))
+        metadata = json.dumps(dict(chart_context=dict(entities=["Parents ages 18 to 69"])))
+        vision = AsyncMock(side_effect=[raw, metadata])
+        self.assertEqual(await run(args, vision), 0)
+        self.assertEqual(vision.await_count, 2)
+        path, = (args.work / "cache").glob("*.json")
+        cache = json.loads(path.read_text())
+        self.assertEqual(cache["record"]["extraction"]["observations"], lines)
+        self.assertEqual(cache["record"]["status"], "ok")
+        ids = [r["obs_id"] for r in cache["record"]["observations"]]
+        self.assertEqual(len(set(ids)), 12)
+        retry = json.dumps(dict(panels=[dict(axis="time", time=years, columns=list(series),
+                    metric="Share", rows=[dict(subject="MOTHERS", values=[28, 23, 9])])]))
+        self.assertEqual(parse_response(retry, "a.png")["status"], "failed")
+        cache["raw"].append(retry)
+        cache["record"].update(status="failed", observations=[])
+        path.write_text(json.dumps(cache))
+        vision.reset_mock()
+        self.assertEqual(await run(args, vision), 0)
+        vision.assert_not_awaited()
+        self.assertEqual(json.loads(path.read_text())["raw"], [raw, retry])
+        self.assertEqual(offline(args.work, False), 0)
+        for mode in ("context", "structured"):
+            record, = cached_charts(args.work, mode)
+            self.assertEqual(record["selected_vlm_attempt"], 0)
+            self.assertEqual([r["obs_id"] for r in record["observations"]], ids)
+            expected = [(name, year, f"{v}%") for name, values in series.items()
+                        for year, v in zip(years, values)]
+            for row, (name, year, value) in zip(record["observations"], expected):
+                slots = row["slots"]
+                self.assertEqual((slots["subject"], slots["qualifiers"], slots["value"]), (name, year, value))
+                self.assertIn(year, row["assertion"])
+                self.assertIn(value, row["assertion"])
+                self.assertIn(name, row["assertion"])
+            native = SimpleNamespace(full_entities=SimpleNamespace(get_by_id=AsyncMock(return_value={})))
+            nodes, _ = await chart_chunk_results(
+                native, dict(_chart_record=record, entity_name="Chart:a", entity_type="chart", summary="Parents"),
+                "chunk-a", dict(file_path="a.png", full_doc_id="doc-a"),
+            )
+            observations = [n for group in nodes.values() for n in group if n["entity_type"] == "Observation"]
+            self.assertEqual(len(observations), 12)
+            self.assertEqual({n["source_id"] for n in observations}, {"chunk-a"})
+
+    async def test_ambiguous_line_series_recheck(self):
+        for periods, values in [("1989, 2000", "1,000"), ("1989, 1989", "1%, 2%"),
+                                ("1989, 2000", "1, 2%"), ("1989, 2000", [1, None]),
+                                ("1989, 2000, 2010", "1%, 2%")]:
+            raw = response(dict(ROW, qualifiers=periods, value=values))
+            self.assertEqual(parse_response(raw, "a")["observations"], [])
+        vision = AsyncMock(side_effect=[raw, response(dict(ROW, qualifiers=[2000, 1989], value=[23, 28]))])
+        record = await extract(PNG, "a", vision)
+        self.assertIn(TABLE_RETRY, vision.await_args.args[0])
+        self.assertEqual([(r["slots"]["qualifiers"], r["slots"]["value"]) for r in record["observations"]],
+                         [("2000", "23"), ("1989", "28")])
+
     async def test_resume_replay_validate(self):
         args = self.setup_paths()
         (args.data / "nested").mkdir()

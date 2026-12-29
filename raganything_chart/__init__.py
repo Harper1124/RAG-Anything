@@ -252,6 +252,55 @@ def nested_assertion(s):
     return " | ".join(parts)
 
 
+def _year_points(row):
+    """Split parallel year/readout lists as a unit, without sorting or filling gaps."""
+    if not isinstance(row, dict):
+        return [row]
+    periods = row.get("qualifiers")
+    if isinstance(periods, str):
+        periods = re.split(r"[,;，；]", periods)
+    if not isinstance(periods, list) or len(periods) < 2:
+        return [row]
+    years = [str(item).strip() for item in periods]
+    if not all(re.fullmatch(r"[12][0-9]{3}", year) for year in years):
+        return [row]
+    values = row.get("value")
+    if isinstance(values, str):
+        # A comma in a thousands group cannot safely stand for a delimiter.
+        if re.search(r"\d,\d{3}(?!\d)", values):
+            raise ValueError("ambiguous year series")
+        values = re.split(r"[,;，；]", values)
+    if (years not in (sorted(set(years)), sorted(set(years), reverse=True))
+            or not isinstance(values, list) or len(values) != len(years)):
+        raise ValueError("ambiguous year series")
+    readings = [str(item).strip() for item in values]
+    units = set()
+    for reading in readings:
+        match = re.fullmatch(r"[+−-]?[0-9]+(?:\.[0-9]+)?\s*([%％]?)", reading)
+        if not match:
+            raise ValueError("ambiguous year series")
+        units.add(match[1])
+    if len(units) != 1:
+        raise ValueError("ambiguous year series")
+    visual = _text(row.get("visual"))
+    return [dict(row, qualifiers=year, value=value,
+                 visual=f"{visual or row.get('subject')} / {year}")
+            for year, value in zip(years, readings)]
+
+
+def _simple_rows(rows, errors, expansions):
+    for index, row in enumerate(rows):
+        try:
+            points = _year_points(row)
+        except ValueError as exc:
+            errors.append({"row": index, "reason": str(exc)})
+            continue
+        if len(points) > 1:
+            expansions.append(dict(row=index, years=[p["qualifiers"] for p in points]))
+        for point in points:
+            yield index, point
+
+
 def normalize_simple(row, source):
     if not isinstance(row, dict) or set(row) - set(FIELDS):
         raise ValueError("expected a flat observation")
@@ -689,7 +738,9 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
         if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
             raise ValueError("expected an observations array")
         points = payload["observations"]
-    for index, row in enumerate(points):
+    expansions = []
+    indexed = _simple_rows(points, errors, expansions) if mode == "simple" and not table else enumerate(points)
+    for index, row in indexed:
         try:
             if mode == "simple":
                 slots = normalize_simple(row, source)
@@ -721,6 +772,8 @@ def parse_response(raw, chart_id, *, doc_id=None, page_idx=None, mode=None):
     record = dict(chart_id=chart_id, schema_version=VERSION, slot_mode=mode,
                 extraction=native, observations=rows, json_repairs=repairs,
                 errors=errors, status="failed" if not rows else "partial" if errors else "ok")
+    if expansions:
+        record["year_expansions"] = expansions
     if mode == "simple":
         record["chart_context"] = {"entities": simple_entities(native.get("chart_context")) or []}
         filter_simple_entities(record)
@@ -777,7 +830,8 @@ async def extract(data, chart_id, vision, context=None, retries=1, log=None,
         if best is None or len(result["observations"]) > len(best["observations"]):
             best = result
         if result["status"] == "failed" or any(
-            e["reason"] in {"conflicting values for same mark", "expected one printed number with optional unit"}
+            e["reason"] in {"conflicting values for same mark", "expected one printed number with optional unit",
+                            "ambiguous year series"}
             for e in result["errors"]
         ):
             prompt = TABLE_RETRY + context_text
@@ -798,7 +852,8 @@ async def extract(data, chart_id, vision, context=None, retries=1, log=None,
     return best
 
 
-async def enrich_simple(record, data, vision, text_model, image_format, *, image=None, render_mode=None):
+async def enrich_simple(record, data, vision, text_model, image_format, *, image=None, render_mode=None,
+                        cached_metadata=None):
     """Read metadata and render assertions without invoking the point reader."""
     async def read(prompt, url):
         messages = [
@@ -812,12 +867,16 @@ async def enrich_simple(record, data, vision, text_model, image_format, *, image
 
     record["chart_context"] = {"entities": []}
     record.pop("study_population", None)
-    record["entity_extraction"] = None
-    try:
-        record["entity_extraction"] = await read(SIMPLE_ENTITIES_PROMPT, image or image_payload(data, image_format))
-    except Exception as exc:
-        record["entity_extraction_error"] = f"{type(exc).__name__}: {exc}"
-    replay_simple_entities(record, record["entity_extraction"])
+    cached_metadata = cached_metadata or {}
+    record["entity_extraction"] = cached_metadata.get("entity_extraction")
+    if not record["entity_extraction"]:
+        try:
+            record["entity_extraction"] = await read(SIMPLE_ENTITIES_PROMPT, image or image_payload(data, image_format))
+        except Exception as exc:
+            record["entity_extraction_error"] = f"{type(exc).__name__}: {exc}"
+    if cached_metadata.get("source_extraction"):
+        record["source_extraction"] = cached_metadata["source_extraction"]
+    replay_simple_entities(record, record["entity_extraction"], record.get("source_extraction"))
     if record["observations"]:
         from .assertions import assertion_mode, generate_assertions
         from .simple_roles import AGE_SUFFIX, AGGREGATES
@@ -831,7 +890,8 @@ async def enrich_simple(record, data, vision, text_model, image_format, *, image
         has_population = record.get("study_population") or any(
             re.search(r"\b(?:adults|respondents)$", name, re.I) for name in names
         )
-        if not has_population and (survey_rows or not names or record.get("entity_evidence", {}).get("subtitle")):
+        if (not has_population and not record.get("source_extraction")
+                and (survey_rows or not names or record.get("entity_evidence", {}).get("subtitle"))):
             try:
                 from PIL import Image, ImageOps
 

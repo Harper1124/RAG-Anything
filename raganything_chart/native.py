@@ -2,9 +2,27 @@
 
 import re
 
+from . import assertion
 from .alignment import align_observations, label_key
 from .chart_graph import build_simple_graph
 from .simple_roles import option_question
+
+
+def prepare_layered_chart(record):
+    """Keep the cached context separate from the literal point assertions."""
+    evidence = record.get("entity_evidence") or {}
+    context = {field: evidence.get(field) for field in ("title", "subtitle", "source_note")}
+    context["entities"] = list(record["chart_context"]["entities"])
+    record["chart_context"] = context
+    record["assertion_mode"] = "layered"
+    for row in record["observations"]:
+        row.update(assertion=assertion(row["slots"]), assertion_status="rendered")
+    return "\n".join(f"{key}: {context[key]}" for key in ("title", "subtitle", "source_note")
+                     if context[key])
+
+
+def mentions(text, name):
+    return bool(re.search(r"(?<!\w)" + re.escape(label_key(name)) + r"(?!\w)", label_key(text or "")))
 
 
 async def merge_chart_results(merge, **kwargs):
@@ -33,7 +51,29 @@ async def merge_chart_results(merge, **kwargs):
 async def chart_chunk_results(rag, info, chunk_id, chunk):
     record = info["_chart_record"]
     chart_id = record["chart_id"]
+    layered = record.get("assertion_mode") == "layered"
+    header = record.get("chart_context", {})
     charts = {chart_id: record}
+    doc_id = chunk["full_doc_id"]
+    document_entities = await rag.full_entities.get_by_id(doc_id) or {}
+    entity_names = document_entities.get("entity_names", [])
+    text_nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(entity_names) if entity_names else {}
+    if layered:
+        # Keep ungrounded row/legend candidates in the archive, out of shared graph nodes.
+        names = [name for name in header["entities"]
+                 if any(mentions(header[field], name) for field in ("title", "subtitle", "source_note"))]
+        # Direct chart-to-text edges would merge paragraph IDs into the image
+        # provenance in LightRAG. Use a document-scoped chart mention instead.
+        for name, node in text_nodes.items():
+            kind = node.get("entity_type", "").casefold().replace(" ", "_")
+            if kind not in {"person", "group", "person_group", "people", "people_group",
+                            "population", "organization", "event"}:
+                continue
+            if len(name.split()) < 2 and not (kind == "person" and len(name) >= 4):
+                continue
+            if any(mentions(header[field], name) for field in ("title", "subtitle")):
+                names.append(name)
+        charts[chart_id] = dict(record, chart_context=dict(header, entities=names))
     context = dict(info.get("_chart_context", {}))
     if record.get("study_population") and not context.get("study_population"):
         context.setdefault("population", record["study_population"])
@@ -91,27 +131,22 @@ async def chart_chunk_results(rag, info, chunk_id, chunk):
 
     # Only bridge source-backed names from this document's native text graph.
     # Keep the two entities distinct, since name agreement does not fix a survey denominator.
-    doc_id = chunk["full_doc_id"]
-    document_entities = await rag.full_entities.get_by_id(doc_id) or {}
-    entity_names = document_entities.get("entity_names", [])
-    if not entity_names:
-        return maybe_nodes, maybe_edges
-    text_nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(entity_names)
     for name, text_node in text_nodes.items():
         key = label_key(name)
-        if len(key.split()) < 2:
-            continue
         text_type = text_node.get("entity_type", "").casefold().replace(" ", "_")
-        targets = [
-            n for n in nodes if label_key(n["canonical_label"]) == key
-            and n["kind"] in {"subject", "respondent_group"}
-            and "chart_local" not in n.get("methods", [])
-            and (
-                n["entity_type"] == "Population"
-                and text_type in {"group", "person_group", "people", "population"}
-                or n["entity_type"].casefold() == text_type == "person"
-            )
-        ]
+        if len(key.split()) < 2 and not (layered and text_type == "person" and len(key) >= 4):
+            continue
+        candidates = [n for n in nodes if label_key(n["canonical_label"]) == key]
+        if layered:
+            targets = [n for n in candidates if n["kind"] == "chart_entity" or
+                       (n["entity_type"] == "Population" and n.get("scope") is None
+                        and text_type in {"group", "person_group", "people", "people_group", "population"})]
+        else:
+            targets = [n for n in candidates if n["kind"] in {"subject", "respondent_group"}
+                       and "chart_local" not in n.get("methods", []) and (
+                           n["entity_type"] == "Population"
+                           and text_type in {"group", "person_group", "people", "population"}
+                           or n["entity_type"].casefold() == text_type == "person")]
         if len(targets) != 1:
             continue
         target = targets[0]["entity_id"]
@@ -122,12 +157,12 @@ async def chart_chunk_results(rag, info, chunk_id, chunk):
             text_chunk = await rag.text_chunks.get_by_id(text_chunk_id)
             if (not text_chunk or text_chunk.get("full_doc_id") != doc_id
                     or text_chunk.get("is_multimodal")
-                    or not re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)",
-                                     label_key(text_chunk["content"]))):
+                    or not mentions(text_chunk["content"], name)):
                 continue
             edge = dict(
                 src_id=name, tgt_id=target, keywords="chart_text_related_entity", weight=1.0,
-                description=f"Text mentions {name}, a group or person also described by the chart.",
+                description=(f"Text and chart context both mention {name}." if layered
+                             else f"Text mentions {name}, a group or person also described by the chart."),
                 source_id=text_chunk_id, file_path=text_chunk["file_path"],
             )
             maybe_edges.setdefault((name, target), []).append(edge)

@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
@@ -228,6 +229,15 @@ async def run(args):
             if v["scope"] in {"charts_only", "charts_and_text"}}
     charts_snapshot = load(args.frozen_charts) if args.frozen_charts else None
     snapshot_id = check_snapshot(charts_snapshot, corpus) if charts_snapshot is not None else None
+    render_mode = None
+    if args.layered:
+        render_mode = "layered"
+        for chart_id, record in charts_snapshot.items():
+            if not isinstance(record.get("entity_evidence"), dict) or not isinstance(
+                    record.get("chart_context", {}).get("entities"), list):
+                raise ValueError(f"Missing frozen chart context for {chart_id}")
+    elif slot_mode() == "simple":
+        render_mode = assertion_mode()
     frozen = {arm: by_id(directory / "contexts.jsonl")
               for arm, directory in (("bm25", args.bm25), ("fusion", args.fusion)) if directory}
     arms = ("native",) if not frozen else ARMS
@@ -251,9 +261,9 @@ async def run(args):
          for item in corpus.values() if item["type"] == "image"],
         chart_context, args.reviewed_context,
         *([snapshot_id] if snapshot_id else []),
-        SIMPLE_EXTRACTION_VERSION, assertion_mode() if slot_mode() == "simple" else None,
+        SIMPLE_EXTRACTION_VERSION, render_mode,
     ]).encode()).hexdigest()
-    with sqlite3.connect(args.work / "run.sqlite") as state:
+    with closing(sqlite3.connect(args.work / "run.sqlite")) as state, state:
         state.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")
         bind(state, "configuration", [fingerprint, models, host, embed_host, VERSION, slot_mode(), LIMIT])
     rag = await build_rag(args.work / "index", "mineru", key, host,
@@ -265,6 +275,7 @@ async def run(args):
             if not initialized["success"]:
                 raise RuntimeError(initialized["error"])
             rag.modal_processors["chart"].frozen_charts = charts_snapshot
+            rag.modal_processors["chart"].layered = args.layered
         chunk_sources = await index_corpus(rag, corpus, args.data, chart_context)
         graphs, node_sources = await inventory(rag.lightrag, chunk_sources)
         if charts_snapshot is not None:
@@ -273,9 +284,24 @@ async def run(args):
                 raise RuntimeError("Native observation inventory does not match the frozen charts")
             graphs["snapshot_id"] = snapshot_id
             graphs["retrieval_budget"] = {"charts": LIMIT, "paragraphs": LIMIT}
+            if args.layered:
+                headers = {}
+                for key, frozen_record in charts_snapshot.items():
+                    doc_id = "chart-mrag-" + key.split("_")[1]
+                    name = digest([doc_id, key]) + ".json"
+                    record = load(Path(rag.lightrag.working_dir) / "chart_records" / "simple" / name)
+                    points = [(row["obs_id"], row["slots"]) for row in record["observations"]]
+                    header = record["chart_context"]
+                    if (record.get("assertion_mode") != "layered" or digest(points) != frozen_record["points_digest"]
+                            or header["entities"] != frozen_record["chart_context"]["entities"]
+                            or any(header[f] != frozen_record["entity_evidence"].get(f)
+                                   for f in ("title", "subtitle", "source_note"))):
+                        raise RuntimeError(f"Layered index differs from frozen record for {key}")
+                    headers[key] = header
+                graphs["chart_contexts"] = headers
         graphs["context_mode"] = "reviewed" if args.reviewed_context else "model_only"
         if slot_mode() == "simple":
-            graphs["assertion_mode"] = assertion_mode()
+            graphs["assertion_mode"] = render_mode
         write(args.work / "graph.json", json.dumps(graphs, ensure_ascii=False, indent=2) + "\n")
         print(f"Indexed {len(chunk_sources)} chunks. See {args.work / 'graph.json'}", flush=True)
         images = {}
@@ -283,7 +309,7 @@ async def run(args):
         for arm in arms:
             directory = args.work / arm
             directory.mkdir(exist_ok=True)
-            with sqlite3.connect(directory / "chart_mrag.sqlite") as db:
+            with closing(sqlite3.connect(directory / "chart_mrag.sqlite")) as db, db:
                 db.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")
                 done = records(db, "answers")
                 for qid in questions:
@@ -311,6 +337,9 @@ async def run(args):
             wanted = [qid for qid in questions if scope == "all" or gold[qid]["scope"] == scope]
             reports[scope] = {
                 arm: dict(total=len(wanted),
+                          questions_with_full_budget=sum(
+                              len(pred[k]["charts"]) == len(pred[k]["paragraphs"]) == LIMIT for k in wanted
+                          ),
                           complete_evidence=sum(set(refs[k]["gt_keypoints"]) <= set(pred[k]["retrieved"])
                                                 for k in wanted),
                           chart_complete=sum(set(gold[k]["subset_chart_ids"]) <= set(pred[k]["charts"])
@@ -319,6 +348,8 @@ async def run(args):
                                             and set(gold[k]["text_evidence_ids"]) <= set(pred[k]["paragraphs"])
                                             for k in wanted),
                           correct=sum(grades[k]["metrics"]["correctness"] for k in wanted),
+                          with_selected_shared_population=sum(bool(pred[k]["native_paths"].get("selected_shared_populations"))
+                                                              for k in wanted),
                           with_selected_cross_chart_path=sum(bool(pred[k]["native_paths"].get("selected_shared_entities"))
                                                              for k in wanted),
                           with_selected_cross_modal_path=sum(bool(pred[k]["native_paths"].get("selected_text_bridges"))
@@ -347,6 +378,8 @@ def main():
     parser.add_argument("--bm25", type=Path)
     parser.add_argument("--fusion", type=Path)
     parser.add_argument("--frozen-charts", type=Path, help="Shared Simple extraction snapshot for native indexing")
+    parser.add_argument("--layered", action="store_true",
+                        help="Use frozen chart headers for shared links and keep point labels local")
     parser.add_argument("--limit", type=int, help="answer and score the first N complete questions")
     parser.add_argument("--reviewed-context", action="store_true", help="Add audited chart context during indexing")
     args = parser.parse_args()
@@ -354,6 +387,8 @@ def main():
         parser.error("Supply both --bm25 and --fusion, or omit both for native only")
     if args.frozen_charts and slot_mode() != "simple":
         parser.error("--frozen-charts requires Simple mode")
+    if args.layered and (not args.frozen_charts or args.reviewed_context):
+        parser.error("--layered requires --frozen-charts without --reviewed-context")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     asyncio.run(run(args))

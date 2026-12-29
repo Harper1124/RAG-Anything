@@ -35,6 +35,10 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode), patch.dict(os.environ, CHART_ASSERTION_MODE=mode, CHART_SLOT_MODE="simple"):
                 await self.check_ingestion(frozen=mode)
 
+    async def test_layered_header_and_point_provenance(self):
+        with patch.dict(os.environ, CHART_SLOT_MODE="simple"):
+            await self.check_ingestion(frozen="layered")
+
     async def check_ingestion(self, *, individual=False, frozen=None):
         import numpy as np
         from lightrag import LightRAG, QueryParam
@@ -135,10 +139,18 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
                     record = parse_response(raw, image.name, mode="simple")
                     record["sha256"] = hashlib.sha256(image.read_bytes()).hexdigest()
                     record["chart_context"] = {"entities": ["Canadian adults"]}
+                    if frozen == "layered":
+                        record["study_population"] = "Canadian adults"
+                        record["chart_context"]["entities"].append("Unsupported label")
+                        record["entity_evidence"] = dict(
+                            title="Community survey" if image.stem == "parks" else "Travel",
+                            subtitle="Support by age", source_note="Survey of Canadian adults conducted in 2024.",
+                        )
                     snapshot[block["chart_id"]] = record
                 calls.clear()
                 await rag._ensure_lightrag_initialized()
                 rag.modal_processors["chart"].frozen_charts = snapshot
+                rag.modal_processors["chart"].layered = frozen == "layered"
             await rag.insert_content_list(blocks, file_path="survey.pdf", doc_id="survey",
                                           display_stats=False)
             if frozen:
@@ -178,6 +190,13 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"{percent}%", chunk["content"])
             self.assertIn(f"{percent}%", observation.properties["description"])
             age = "50+" if percent == 52 else "30-49"
+            if frozen == "layered":
+                self.assertIn("Support by age", chunk["content"])
+                self.assertIn("Survey of Canadian adults", chunk["content"])
+                self.assertNotIn("Canadian adults", observation.properties["description"])
+                self.assertIn(age, observation.properties["description"])
+                self.assertFalse(await graph.has_edge(bridged[0], observation.id))
+                continue
             if frozen == "context":
                 self.assertIn("Population: Canadian adults", observation.properties["description"])
                 self.assertNotIn("Respondent group:", observation.properties["description"])
@@ -186,6 +205,13 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await graph.has_edge(bridged[0], observation.id))
         self.assertEqual(len(image_sources), 2)
         self.assertEqual({n.properties["source_id"] for n in charts}, image_sources)
+        if frozen == "layered":
+            self.assertNotIn("title", snapshot["parks"]["chart_context"])
+            for chart in charts:
+                description = chart.properties["description"]
+                self.assertIn("Support by age", description)
+                self.assertNotIn("first bar", description)
+                self.assertFalse(await graph.has_edge(chart.id, "Community survey"))
         from_first_chart = await storage.get_knowledge_graph(charts[0].id, max_depth=4)
         self.assertIn(charts[1].id, {node.id for node in from_first_chart.nodes})
         status = await storage.doc_status.get_by_id("survey")
@@ -214,7 +240,12 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["shared_entity_count"], 1)
         self.assertEqual(len(counts["shared_populations"]), 1)
         self.assertEqual(counts["survey_population_edges"], 2)
-        self.assertEqual(counts["text_bridge_count"], 1)
+        self.assertEqual(counts["text_bridge_count"], 2 if frozen == "layered" else 1)
+        if frozen == "layered":
+            self.assertEqual(counts["shared_observation_edges"], 0)
+            direct, = [b for b in counts["text_bridges"] if "Community survey" in b["endpoints"]]
+            self.assertEqual(len(direct["charts"]), 1)
+            self.assertEqual(direct["paragraphs"], ["paragraph_00001_01"])
         chart_ids, paragraph_ids, paths = await retrieve_native(
             rag, "What does the survey say about Canadian adults?",
             {key: {"type": "image" if key.startswith("chart_") else "text"}
@@ -224,4 +255,4 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(chart_ids + paragraph_ids), set(chunk_sources.values()))
         self.assertEqual(len(paths["selected_shared_entities"]), 1)
         self.assertEqual(len(paths["selected_shared_populations"]), 1)
-        self.assertEqual(len(paths["selected_text_bridges"]), 1)
+        self.assertEqual(len(paths["selected_text_bridges"]), 2 if frozen == "layered" else 1)

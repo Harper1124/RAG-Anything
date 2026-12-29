@@ -1105,6 +1105,7 @@ class ChartModalProcessor(ImageModalProcessor):
     """Keep the image chunk format while extracting source-specific assertions."""
 
     frozen_charts = None
+    layered = False
 
     async def parse_chart(self, item, item_info=None):
         import hashlib
@@ -1126,7 +1127,7 @@ class ChartModalProcessor(ImageModalProcessor):
                 raise ValueError(f"Frozen chart mismatch for {chart_id}")
             record.update(cache_chart_id=record["chart_id"], chart_id=chart_id,
                           image=str(path), doc_id=info.get("doc_id"), page=info.get("page_idx"),
-                          assertion_mode=assertion_mode())
+                          assertion_mode="layered" if self.layered else assertion_mode())
             return record
         context = {
             key: item[key]
@@ -1166,7 +1167,13 @@ class ChartModalProcessor(ImageModalProcessor):
             reviewed = item.get("chart_context") or {}
             if reviewed:
                 record["reviewed_context"] = reviewed
-            apply_simple_chart_context(record, reviewed)
+            header = ""
+            if self.layered:
+                from raganything_chart.native import prepare_layered_chart
+
+                header = prepare_layered_chart(record)
+            else:
+                apply_simple_chart_context(record, reviewed)
             target = Path(self.lightrag.working_dir) / "chart_records" / record["slot_mode"]
             target.mkdir(parents=True, exist_ok=True)
             chart_key = digest([record["doc_id"], record["chart_id"]])
@@ -1179,15 +1186,16 @@ class ChartModalProcessor(ImageModalProcessor):
             if not record["observations"]:
                 raise ValueError(record["errors"])
             name = entity_name or f"Chart:{chart_key}"
-            description = "\n".join(
+            summary = "\n".join(
                 [f"Chart: {record['chart_id']} ({chart_key})"]
+                + ([header] if header else [])
                 + [f"Chart entity: {name}" for name in record.get("chart_context", {}).get("entities", [])]
-                + [row["assertion"] for row in record["observations"]]
             )
+            description = "\n".join([summary] + [row["assertion"] for row in record["observations"]])
             return description, {
                 "entity_name": name,
                 "entity_type": "chart",
-                "summary": description,
+                "summary": summary if self.layered else description,
                 "chart_id": record["chart_id"],
                 "chart_status": record["status"],
                 "_chart_record": record,

@@ -215,6 +215,9 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
                 )]
                 if not group_scope and method != "reviewed_alias":
                     method = "chart_local"
+            if chart.get("assertion_mode") == "layered":
+                # A point label (e.g. Total) cannot join charts in the layered index.
+                method, scope = "chart_local", [chart_key, scope]
             entity_id = digest([namespace, kind, label_key(canonical), scope])
             entity = entities.setdefault(entity_id, dict(
                 entity_id=entity_id, kind=kind, canonical_label=canonical,

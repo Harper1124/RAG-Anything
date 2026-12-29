@@ -47,6 +47,15 @@ async def chart_chunk_results(rag, info, chunk_id, chunk):
         dict(row, chart_id=chart_id, slot_mode=record["slot_mode"], image=record["image"])
         for row in record["observations"]
     ]
+    if "cache_chart_id" in record:
+        # The extraction cache uses filenames. Bind only the graph projection to corpus IDs.
+        for row in observations:
+            source = row["slots"]["source"]
+            if source["chart_id"] != record["cache_chart_id"]:
+                raise ValueError(f"Wrong frozen observation source for {chart_id}")
+            row["slots"] = dict(row["slots"], source=dict(
+                source, chart_id=chart_id, doc_id=record["doc_id"], page_idx=record["page"],
+            ))
     aligned = align_observations(observations, namespace="raganything-chart",
                                  charts=charts, contexts=contexts)
     nodes, edges = build_simple_graph(aligned, namespace="raganything-chart",

@@ -1104,6 +1104,8 @@ class ImageModalProcessor(BaseModalProcessor):
 class ChartModalProcessor(ImageModalProcessor):
     """Keep the image chunk format while extracting source-specific assertions."""
 
+    frozen_charts = None
+
     async def parse_chart(self, item, item_info=None):
         import hashlib
 
@@ -1116,6 +1118,16 @@ class ChartModalProcessor(ImageModalProcessor):
         chart_id = item.get("chart_id") or digest(
             [info.get("doc_id") or str(path), info.get("page_idx"), info.get("index")]
         )
+        if self.frozen_charts is not None:
+            from copy import deepcopy
+
+            record = deepcopy(self.frozen_charts[chart_id])
+            if mode != "simple" or record["sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError(f"Frozen chart mismatch for {chart_id}")
+            record.update(cache_chart_id=record["chart_id"], chart_id=chart_id,
+                          image=str(path), doc_id=info.get("doc_id"), page=info.get("page_idx"),
+                          assertion_mode=assertion_mode())
+            return record
         context = {
             key: item[key]
             for key in ("image_caption", "img_caption", "image_footnote",
@@ -1182,6 +1194,8 @@ class ChartModalProcessor(ImageModalProcessor):
                 "_chart_context": reviewed,
             }
         except Exception as exc:
+            if self.frozen_charts is not None:
+                raise
             logger.warning(f"Chart extraction failed, using image description: {exc}")
             description, entity = await super().generate_description_only(
                 modal_content, content_type, item_info, entity_name

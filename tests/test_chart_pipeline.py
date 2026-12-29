@@ -620,6 +620,23 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["assertion"], "Population: U.S. adults | Total | Smaller houses = 42% | Mark: 42%")
         self.assertEqual((args.work / "charts.jsonl").read_bytes(), original)
 
+        from reproduce.chart_native_pair import prepare, load, check_snapshot
+
+        corpus = {"out": dict(type="image", img_path=str(args.data / "a.png"))}
+        work = args.work.parent / "pair"
+        work.mkdir()
+        with patch("reproduce.chart_native_pair.subprocess.run") as launch:
+            snapshot, fingerprint = prepare(work, corpus, args.work.parent)
+            self.assertEqual(prepare(work, corpus, None), (snapshot, fingerprint))
+            launch.assert_not_called()
+        records = load(snapshot)
+        self.assertEqual(records["out"]["chart_context"]["entities"], ["U.S. adults"])
+        point = records["out"]["observations"][0]
+        self.assertNotIn("assertion", point)
+        point["slots"]["value"] = "100%"
+        with self.assertRaises(ValueError):
+            check_snapshot(records, corpus)
+
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

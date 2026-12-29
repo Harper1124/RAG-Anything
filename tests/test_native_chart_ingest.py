@@ -1,6 +1,8 @@
 import atexit
+import hashlib
 import importlib.util
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -28,7 +30,12 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
     async def test_individual_fallback_keeps_chart_and_text_links(self):
         await self.check_ingestion(individual=True)
 
-    async def check_ingestion(self, *, individual=False):
+    async def test_frozen_simple_charts(self):
+        for mode in ("context", "structured"):
+            with self.subTest(mode=mode), patch.dict(os.environ, CHART_ASSERTION_MODE=mode, CHART_SLOT_MODE="simple"):
+                await self.check_ingestion(frozen=mode)
+
+    async def check_ingestion(self, *, individual=False, frozen=None):
         import numpy as np
         from lightrag import LightRAG, QueryParam
         from lightrag.kg.shared_storage import initialize_pipeline_status, set_default_workspace
@@ -62,7 +69,10 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
                 "Canadian adults responded to the community survey.\n<|COMPLETE|>"
             )
 
+        calls = []
+
         async def vision(prompt, **kwargs):
+            calls.append(prompt)
             if "Context: " not in prompt:
                 return json.dumps(dict(chart_context={"entities": ["Canadian adults"]}))
             context = json.loads(prompt.split("Context: ", 1)[1])
@@ -115,8 +125,25 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             patch.object(rag.doc_parser, "check_installation", return_value=True),
             patch("raganything_chart.image_payload", return_value="data:image/png;base64,mock"),
         ):
+            if frozen:
+                from raganything_chart import parse_response
+
+                snapshot = {}
+                for block in blocks[1:]:
+                    image = Path(block["img_path"])
+                    raw = await vision("Context: " + json.dumps(block))
+                    record = parse_response(raw, image.name, mode="simple")
+                    record["sha256"] = hashlib.sha256(image.read_bytes()).hexdigest()
+                    record["chart_context"] = {"entities": ["Canadian adults"]}
+                    snapshot[block["chart_id"]] = record
+                calls.clear()
+                await rag._ensure_lightrag_initialized()
+                rag.modal_processors["chart"].frozen_charts = snapshot
             await rag.insert_content_list(blocks, file_path="survey.pdf", doc_id="survey",
                                           display_stats=False)
+            if frozen:
+                self.assertFalse(calls)
+                self.assertEqual(snapshot["parks"]["chart_id"], "parks.png")
 
         graph = storage.chunk_entity_relation_graph
         text_node = await graph.get_node("Canadian adults")
@@ -151,7 +178,11 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"{percent}%", chunk["content"])
             self.assertIn(f"{percent}%", observation.properties["description"])
             age = "50+" if percent == 52 else "30-49"
-            self.assertIn(f"Population: Canadian adults | Respondent group: {age}", observation.properties["description"])
+            if frozen == "context":
+                self.assertIn("Population: Canadian adults", observation.properties["description"])
+                self.assertNotIn("Respondent group:", observation.properties["description"])
+            else:
+                self.assertIn(f"Population: Canadian adults | Respondent group: {age}", observation.properties["description"])
             self.assertTrue(await graph.has_edge(bridged[0], observation.id))
         self.assertEqual(len(image_sources), 2)
         self.assertEqual({n.properties["source_id"] for n in charts}, image_sources)

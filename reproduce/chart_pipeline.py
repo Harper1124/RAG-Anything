@@ -365,21 +365,12 @@ def frozen_points(work, key, sha):
     return record, cache["raw"]
 
 
-def render_cached(source, work, mode):
-    """Use one experiment's point and entity caches without loading models or images."""
-    mode = assertion_mode(mode)
-    if source.resolve() == work.resolve():
-        raise ValueError("Use a separate output directory for rendered records")
-    config = dict(schema=VERSION, slot_mode="simple", assertion_mode=mode,
-                  extraction_version=SIMPLE_EXTRACTION_VERSION, source_work=str(source.resolve()))
-    manifest = work / "manifest.json"
-    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != config:
-        raise ValueError("Output directory belongs to another experiment")
-    records = []
+def cached_charts(source, mode):
+    """Rebuild verified Simple observations and chart evidence without model calls."""
     for line in (source / "charts.jsonl").read_text(encoding="utf-8").splitlines():
         saved = json.loads(line)
         key, sha = saved["chart_id"], saved["sha256"]
-        record, raw = frozen_points(source, key, sha)
+        record, _ = frozen_points(source, key, sha)
         cached = json.loads(Path(record["points_cache"]).read_text(encoding="utf-8"))["record"]
         if saved != cached or "entity_extraction" not in saved:
             raise ValueError(f"Missing or inconsistent entity cache for {key}")
@@ -393,8 +384,25 @@ def render_cached(source, work, mode):
         if (record["chart_context"] != saved["chart_context"]
                 or record.get("study_population") != saved.get("study_population")):
             raise ValueError(f"Cannot reproduce chart entities for {key}")
+        record.update(image=saved["image"], sha256=sha)
+        yield record
+
+
+def render_cached(source, work, mode):
+    """Use one experiment's point and entity caches without loading models or images."""
+    mode = assertion_mode(mode)
+    if source.resolve() == work.resolve():
+        raise ValueError("Use a separate output directory for rendered records")
+    config = dict(schema=VERSION, slot_mode="simple", assertion_mode=mode,
+                  extraction_version=SIMPLE_EXTRACTION_VERSION, source_work=str(source.resolve()))
+    manifest = work / "manifest.json"
+    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != config:
+        raise ValueError("Output directory belongs to another experiment")
+    records = []
+    for record in cached_charts(source, mode):
+        key, sha = record["chart_id"], record["sha256"]
         rel = f"cache/{digest([config, key, sha])}.json"
-        record.update(image=saved["image"], sha256=sha, cache=rel)
+        record["cache"] = rel
         records.append(record)
     if not records or len({r["chart_id"] for r in records}) != len(records):
         raise ValueError("Empty source or duplicate chart IDs")

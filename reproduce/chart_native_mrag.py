@@ -11,7 +11,7 @@ from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
-from raganything_chart import image_payload, SIMPLE_EXTRACTION_VERSION, slot_mode, VERSION
+from raganything_chart import digest, image_payload, SIMPLE_EXTRACTION_VERSION, slot_mode, VERSION
 from raganything_chart.assertions import assertion_mode
 from reproduce.chart_expand import by_id
 from reproduce.chart_mrag import bind, export, read_corpus, records, save, score
@@ -30,6 +30,21 @@ SYSTEM = (
 
 def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_snapshot(charts, corpus):
+    images = {key: Path(item["img_path"]) for key, item in corpus.items() if item["type"] == "image"}
+    if charts.keys() != images.keys():
+        raise ValueError("Frozen charts must cover the image corpus exactly")
+    for key, image in images.items():
+        record = charts[key]
+        points = [(row["obs_id"], row["slots"]) for row in record["observations"]]
+        if (record["slot_mode"] != "simple" or record["chart_id"] != image.name
+                or record["sha256"] != hashlib.sha256(image.read_bytes()).hexdigest()
+                or not points or record["points_digest"] != digest(points)
+                or "assertion_responses" in record or "reviewed_context" in record):
+            raise ValueError(f"Invalid frozen chart for {key}")
+    return digest(charts)
 
 
 def source_ids(row, corpus):
@@ -211,8 +226,11 @@ async def run(args):
     corpus = read_corpus(args.data)
     gold = {k: v for k, v in by_id(args.data / "question_evidence.jsonl").items()
             if v["scope"] in {"charts_only", "charts_and_text"}}
-    frozen = {"bm25": by_id(args.bm25 / "contexts.jsonl"),
-              "fusion": by_id(args.fusion / "contexts.jsonl")}
+    charts_snapshot = load(args.frozen_charts) if args.frozen_charts else None
+    snapshot_id = check_snapshot(charts_snapshot, corpus) if charts_snapshot is not None else None
+    frozen = {arm: by_id(directory / "contexts.jsonl")
+              for arm, directory in (("bm25", args.bm25), ("fusion", args.fusion)) if directory}
+    arms = ("native",) if not frozen else ARMS
     for rows in frozen.values():
         if rows.keys() != gold.keys() or any(rows[k]["question"] != gold[k]["query"] for k in rows):
             raise ValueError("Frozen contexts and gold questions must match exactly")
@@ -232,6 +250,7 @@ async def run(args):
         [hashlib.sha256(Path(item["img_path"]).read_bytes()).hexdigest()
          for item in corpus.values() if item["type"] == "image"],
         chart_context, args.reviewed_context,
+        *([snapshot_id] if snapshot_id else []),
         SIMPLE_EXTRACTION_VERSION, assertion_mode() if slot_mode() == "simple" else None,
     ]).encode()).hexdigest()
     with sqlite3.connect(args.work / "run.sqlite") as state:
@@ -241,8 +260,19 @@ async def run(args):
                           os.getenv("EMBEDDING_BINDING_API_KEY") or key, embed_host)
     rag.config.enable_chart_processing = True
     try:
+        if charts_snapshot is not None:
+            initialized = await rag._ensure_lightrag_initialized()
+            if not initialized["success"]:
+                raise RuntimeError(initialized["error"])
+            rag.modal_processors["chart"].frozen_charts = charts_snapshot
         chunk_sources = await index_corpus(rag, corpus, args.data, chart_context)
         graphs, node_sources = await inventory(rag.lightrag, chunk_sources)
+        if charts_snapshot is not None:
+            expected = sum(len(record["observations"]) for record in charts_snapshot.values())
+            if graphs["observations"] != expected or set(graphs["charts_with_observations"]) != set(charts_snapshot):
+                raise RuntimeError("Native observation inventory does not match the frozen charts")
+            graphs["snapshot_id"] = snapshot_id
+            graphs["retrieval_budget"] = {"charts": LIMIT, "paragraphs": LIMIT}
         graphs["context_mode"] = "reviewed" if args.reviewed_context else "model_only"
         if slot_mode() == "simple":
             graphs["assertion_mode"] = assertion_mode()
@@ -250,7 +280,7 @@ async def run(args):
         print(f"Indexed {len(chunk_sources)} chunks. See {args.work / 'graph.json'}", flush=True)
         images = {}
         reports, results = {}, {}
-        for arm in ARMS:
+        for arm in arms:
             directory = args.work / arm
             directory.mkdir(exist_ok=True)
             with sqlite3.connect(directory / "chart_mrag.sqlite") as db:
@@ -262,6 +292,8 @@ async def run(args):
                     query = gold[qid]["query"]
                     if arm == "native":
                         charts, texts, paths = await retrieve_native(rag, query, corpus, chunk_sources, node_sources)
+                        if charts_snapshot is not None and "retrieval_error" in paths:
+                            raise RuntimeError(f"Retrieval failed for {qid}: {paths['retrieval_error']}")
                     else:
                         charts, texts = source_ids(frozen[arm][qid], corpus)
                         paths = {}
@@ -310,11 +342,18 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("data", "work", "bm25", "fusion"):
+    for option in ("data", "work"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--bm25", type=Path)
+    parser.add_argument("--fusion", type=Path)
+    parser.add_argument("--frozen-charts", type=Path, help="Shared Simple extraction snapshot for native indexing")
     parser.add_argument("--limit", type=int, help="answer and score the first N complete questions")
     parser.add_argument("--reviewed-context", action="store_true", help="Add audited chart context during indexing")
     args = parser.parse_args()
+    if bool(args.bm25) != bool(args.fusion):
+        parser.error("Supply both --bm25 and --fusion, or omit both for native only")
+    if args.frozen_charts and slot_mode() != "simple":
+        parser.error("--frozen-charts requires Simple mode")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     asyncio.run(run(args))

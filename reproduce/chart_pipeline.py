@@ -27,7 +27,8 @@ from pathlib import Path                  # 面向对象的路径工具（支持
 
 # 从项目内模块 raganything_chart 导入常量和核心提取/解析函数
 from raganything_chart import (
-    MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
+    MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SOURCE_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
+    enrich_simple,
     parse_response, replay_simple_entities, replay_simple_roles, SIMPLE_EXTRACTION_VERSION, slot_mode,
 )
 from raganything_chart.assertions import ASSERTION_SYSTEM, replay_assertions
@@ -251,16 +252,23 @@ def offline(work, replay):
                 if "assertion_responses" in saved:
                     rebuilt["chart_context"] = {"entities": []}
                     rebuilt.pop("study_population", None)
-                replay_simple_entities(rebuilt, saved.get("entity_extraction"))
+                replay_simple_entities(rebuilt, saved.get("entity_extraction"), saved.get("source_extraction"))
                 if "assertion_responses" in saved:
                     replay_assertions(rebuilt, saved["assertion_responses"])
                 if "role_extraction" in saved:
                     replay_simple_roles(rebuilt, saved["role_extraction"])
             if replay:
                 record.update(rebuilt)
+            elif manifest.get("extraction_version") == "independent-assertions-v1" and record == saved:
+                # V1 discarded valid source notes when entities contained objects.
+                # Validate the historical export against its cache and the parsed points.
+                if (rebuilt["extraction"] != saved["extraction"]
+                        or [(o["obs_id"], o["slots"]) for o in rebuilt["observations"]]
+                        != [(o["obs_id"], o["slots"]) for o in saved["observations"]]):
+                    raise ValueError(f"Invalid historical export for {key}")
             elif any(rebuilt.get(field) != record.get(field) for field in (
                     "observations", "extraction", "role_extraction", "role_batch_obs_ids", "assertion_responses",
-                    "chart_context", "model_study_population", "source_note_population",
+                    "chart_context", "model_study_population", "source_note_population", "study_population",
             )):
                 raise ValueError(f"Invalid assertion in {key}")
         elif record["observations"]:
@@ -333,6 +341,27 @@ def compare(work, other):
     return 0
 
 
+def frozen_points(work, key, sha):
+    """Require a matching cache and reproduce the original IDs before any new calls."""
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != VERSION or manifest.get("slot_mode") != "simple":
+        raise ValueError("Expected a Simple point cache of the current schema")
+    cache_path = work / "cache" / (digest([manifest, key, sha]) + ".json")
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    saved = cache["record"]
+    if saved["sha256"] != sha or saved["chart_id"] != key or saved["slot_mode"] != "simple":
+        raise ValueError(f"Wrong source cache for {key}")
+    selected = saved["selected_vlm_attempt"]
+    record = parse_response(cache["raw"][selected], key, mode="simple")
+    points = [(row["obs_id"], row["slots"]) for row in saved["observations"]]
+    if not points or points != [(row["obs_id"], row["slots"]) for row in record["observations"]]:
+        raise ValueError(f"Cannot reproduce frozen slots and obs_id for {key}")
+    record.update(selected_vlm_attempt=selected, vlm_attempts=cache["raw"],
+                  visual_checks=saved.get("visual_checks", []), points_cache=str(cache_path),
+                  points_digest=digest(points))
+    return record, cache["raw"]
+
+
 async def run(args, vision, text_model=None):
     """核心异步提取流程：扫描图片、写入 manifest、复用缓存或调用视觉模型提取并导出结果。
 
@@ -362,6 +391,14 @@ async def run(args, vision, text_model=None):
 
     work = args.work
     mode = slot_mode(getattr(args, "slot_mode", None))
+    reuse = getattr(args, "reuse_points", None)
+    if reuse:
+        if mode != "simple" or not source.is_file() or text_model is None:
+            raise ValueError("--reuse-points requires one Simple image and a text model")
+        if work.resolve() == reuse.resolve():
+            raise ValueError("Choose a new --work directory to preserve the source cache")
+        frozen_image = source.read_bytes()
+        frozen, attempts = frozen_points(reuse, source.name, hashlib.sha256(frozen_image).hexdigest())
     manifest = work / "manifest.json"
     if manifest.exists():
         existing = json.loads(manifest.read_text(encoding="utf-8"))
@@ -377,6 +414,9 @@ async def run(args, vision, text_model=None):
                   root=str(root))
     if mode == "simple":
         config["extraction_version"] = SIMPLE_EXTRACTION_VERSION
+        config["source_prompt"] = digest(SOURCE_PROMPT)
+    if reuse:
+        config.update(points_cache=frozen["points_cache"], points_digest=frozen["points_digest"])
     if mode == "simple" and text_model is not None:
         config.update(text_model=args.text_model, assertion_prompt=digest(ASSERTION_SYSTEM))
     write(work / "manifest.json", dump(config))
@@ -385,7 +425,7 @@ async def run(args, vision, text_model=None):
     for path in paths[:args.limit]:
         key = path.relative_to(root).as_posix()
         raw = []
-        data = path.read_bytes()
+        data = frozen_image if reuse else path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         rel = f"cache/{digest([config, key, sha])}.json"
         cache = work / rel
@@ -398,9 +438,17 @@ async def run(args, vision, text_model=None):
                 record = old
         if record is None:
             try:
-                record = await extract(data, key, vision, retries=args.retries, log=raw,
-                                       image_format=args.image_format, mode=mode, text_model=text_model)
+                if reuse:
+                    record, raw = frozen, attempts
+                    await enrich_simple(record, data, vision, text_model, args.image_format)
+                    if digest([(row["obs_id"], row["slots"]) for row in record["observations"]]) != config["points_digest"]:
+                        raise ValueError("Enrichment modified frozen observations")
+                else:
+                    record = await extract(data, key, vision, retries=args.retries, log=raw,
+                                           image_format=args.image_format, mode=mode, text_model=text_model)
             except Exception as exc:
+                if reuse:
+                    raise
                 # 捕获单张图片的异常并记为 failed，避免中断整批提取任务
                 record = dict(schema_version=VERSION, chart_id=key, slot_mode=mode, status="failed",
                               observations=[], errors=[{"reason": f"{type(exc).__name__}: {exc}"[:500]}])
@@ -475,6 +523,7 @@ def main():
     parser.add_argument("stage", choices=["extract", "validate", "replay", "compare", "diagnose"])
     parser.add_argument("--data", type=Path, help="one chart or a directory of charts")
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--reuse-points", type=Path, help="Source Simple --work for one image. Skip all point calls.")
     parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
     parser.add_argument("--model", default=os.getenv("VISION_MODEL"))
     parser.add_argument("--text-model", default=os.getenv("LLM_MODEL"), help="Text LLM for standalone Simple assertions")

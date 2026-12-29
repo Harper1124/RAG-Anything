@@ -526,6 +526,64 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["observations"][0]["assertion"], sentence)
         self.assertIn("entity reader unavailable", record["entity_extraction_error"])
 
+    async def test_frozen_points_and_independent_source_replay(self):
+        from raganything_chart import SIMPLE_ENTITIES_PROMPT, SOURCE_PROMPT
+
+        args = self.setup_paths()
+        args.data = args.data / "a.png"
+        args.text_model = "text"
+        point = dict(ROW, subject="Total", metric="Prefer smaller houses", qualifiers=None)
+        await run(args, AsyncMock(return_value=response(point)))
+        source = args.work / "charts.jsonl"
+        original = source.read_bytes()
+        args.reuse_points = args.work
+        args.work = source.parent.parent / "refreshed"
+        metadata = json.dumps({"chart_context": {"title": "Housing", "subtitle": "Preferences",
+                                                "entities": [{"name": "Total"}, None]}})
+        citation = json.dumps({"source_note": "Source: Survey of U.S. adults conducted March 27-April 2, 2023."})
+        vision = AsyncMock(side_effect=[metadata, citation])
+        text = AsyncMock(return_value="52% of U.S. adults prefer smaller houses.")
+        self.assertEqual(await run(args, vision, text), 0)
+        self.assertEqual([call.args[0] for call in vision.await_args_list], [SIMPLE_ENTITIES_PROMPT, SOURCE_PROMPT])
+        self.assertEqual(json.loads(text.await_args.args[0])["respondents"], "U.S. adults")
+        self.assertEqual(offline(args.work, True), 0)
+        self.assertEqual(offline(args.work, False), 0)
+        chart = json.loads((args.work / "charts.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(chart["chart_context"]["entities"], ["U.S. adults"])
+        self.assertEqual(chart["entity_evidence"]["title"], "Housing")
+        self.assertEqual(chart["observations"][0]["assertion_status"], "generated")
+        self.assertEqual(source.read_bytes(), original)
+        args.data.write_bytes(fixture("WEBP"))
+        with self.assertRaises(FileNotFoundError):
+            await run(args, vision, text)
+        self.assertEqual(vision.await_count, 2)
+
+    async def test_object_entities_and_age_roles(self):
+        from raganything_chart.assertions import sentence_error
+
+        point = dict(ROW, subject="People who are religious and not religious",
+                     metric="very strong or strong conflicts among Ages 50+", qualifiers=None, value="55%")
+        meta = dict(source_note="Survey of Israeli adults conducted March 15-April 24, 2023.",
+                    title="Perceived conflict", entities=[{"name": "Ages 50+"}, {"name": point["subject"]}])
+        vision = AsyncMock(side_effect=[response(point), json.dumps(dict(chart_context=meta))])
+        text = AsyncMock(return_value="Among Israeli adults aged 50+, 55% say conflicts between people "
+                                     "who are religious and not religious are very strong or strong.")
+        result = await extract(PNG, "A", vision, text_model=text)
+        self.assertEqual(vision.await_count, 2)
+        self.assertEqual(result["chart_context"]["entities"], ["Israeli adults"])
+        self.assertEqual(result["observations"][0]["assertion_status"], "generated")
+        request = json.loads(text.await_args.args[0])
+        self.assertEqual(request["respondent_age"], "50+")
+        self.assertEqual(request["comparison_target"], point["subject"])
+        self.assertEqual(request["chart_context"]["source_note"], meta["source_note"])
+        self.assertIsNotNone(sentence_error(
+            "Among people who are religious and not religious, 55% say they have very strong or strong "
+            "conflicts with Israeli adults aged 50+.", point, "Israeli adults"))
+        total = dict(ROW, subject="Total", metric="Prefer smaller houses", qualifiers=None)
+        self.assertIsNotNone(sentence_error("52% of Total prefer smaller houses.", total, None))
+        self.assertIsNone(sentence_error("52% of U.S. adults who are Postgrads prefer smaller houses.",
+                                         dict(total, subject="Postgrad"), "U.S. adults"))
+
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

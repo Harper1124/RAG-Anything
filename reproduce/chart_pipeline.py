@@ -254,7 +254,8 @@ def offline(work, replay):
             if replay:
                 record.update(rebuilt)
             elif any(rebuilt.get(field) != record.get(field) for field in (
-                    "observations", "extraction", "role_extraction", "chart_context", "model_study_population"
+                    "observations", "extraction", "role_extraction", "role_batch_obs_ids",
+                    "chart_context", "model_study_population", "source_note_population",
             )):
                 raise ValueError(f"Invalid assertion in {key}")
         elif record["observations"]:

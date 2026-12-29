@@ -421,7 +421,10 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                 result = await extract(image.read_bytes() if image.is_file() else PNG, chart_id, vision,
                                        mode="simple", image_format="jpeg", text_model=text_model)
                 self.assertEqual(vision.await_count, len(replies))
-                text_model.assert_awaited_once()
+                self.assertEqual(text_model.await_count, 1 if axis == "group" else 4)
+                self.assertNotIn("chart_context", vision.await_args_list[0].args[0])
+                self.assertEqual([obs_id for batch in result["role_batch_obs_ids"] for obs_id in batch.values()],
+                                 [row["obs_id"] for row in result["observations"]])
                 self.assertEqual(result["status"], "ok", result["errors"])
                 self.assertEqual(result["chart_context"]["entities"], [population])
                 self.assertEqual(result["model_study_population"], population)
@@ -446,6 +449,23 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                     before = parse_response(initial_raw, chart_id)["observations"]
                     self.assertEqual([(r["obs_id"], r["slots"]) for r in before],
                                      [(r["obs_id"], r["slots"]) for r in result["observations"]])
+                if axis == "group":
+                    probe = probe.parents[2] / "chart_simple_two_stage_probe" / chart_id / "cache"
+                    unbound = json.dumps(dict(observations=[dict(row, metric=row["value"]) for row in initial],
+                                              chart_context={"entities": columns}))
+                    metadata = json.dumps(dict(chart_context={"entities": ["Israelis"], "source_note":
+                                              "Survey of Israeli adults conducted March 15-April 24, 2023. Q63a-d."}))
+                    if cached := next(probe.glob("*.json"), None):
+                        saved = json.loads(cached.read_text(encoding="utf-8"))
+                        unbound, metadata = saved["raw"][0], saved["record"]["entity_extraction"]
+                    vision = AsyncMock(side_effect=[unbound, json.dumps(table), metadata])
+                    result = await extract(PNG, chart_id, vision, text_model=text_model)
+                    self.assertIn("dot readings lack legend bindings", vision.await_args_list[1].args[0])
+                    self.assertNotIn("chart_context", vision.await_args_list[1].args[0])
+                    self.assertEqual(result["visual_checks"][0]["errors"][0]["expected_cells"], 12)
+                    self.assertEqual(result["chart_context"]["entities"], ["Israeli adults"])
+                    self.assertEqual(result["model_study_population"], "Israeli adults")
+                    self.assertEqual(len(result["observations"]), 12)
 
     async def test_role_replay_rejects_changed_value_and_unseen_group(self):
         args = self.setup_paths()
@@ -569,8 +589,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         processor = ChartModalProcessor.__new__(ChartModalProcessor)
         processor.lightrag = SimpleNamespace(working_dir=args.work)
         processor.modal_caption_func = AsyncMock(return_value=response(ROW))
-        obs_id = parse_response(response(ROW), "test", doc_id="A")["observations"][0]["obs_id"]
-        processor.llm_model_func = AsyncMock(return_value=json.dumps(dict(population=None, roles={obs_id: dict(
+        processor.llm_model_func = AsyncMock(return_value=json.dumps(dict(population=None, roles={"p1": dict(
             metric=ROW["metric"], respondent_group=None, evaluation_target=ROW["subject"], answer_option=None,
         )})))
         item = {"type": "image", "img_path": str(image), "is_chart": True, "chart_id": "test"}

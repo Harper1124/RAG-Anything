@@ -151,7 +151,7 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"{percent}%", chunk["content"])
             self.assertIn(f"{percent}%", observation.properties["description"])
             age = "50+" if percent == 52 else "30-49"
-            self.assertIn(f"Canadian adults aged {age}", observation.properties["description"])
+            self.assertIn(f"Population: Canadian adults | Respondent group: {age}", observation.properties["description"])
             self.assertTrue(await graph.has_edge(bridged[0], observation.id))
         self.assertEqual(len(image_sources), 2)
         self.assertEqual({n.properties["source_id"] for n in charts}, image_sources)

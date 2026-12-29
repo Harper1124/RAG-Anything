@@ -16,7 +16,7 @@ from PIL import Image
 from raganything_chart import FIELDS, extract, image_payload, normalize_nested, parse_response, slot_mode
 from raganything_chart import PROMPTS, SYSTEM, TABLE_RETRY
 from raganything_chart.response_json import decode
-from reproduce.chart_pipeline import compare, diagnose, offline, online, run
+from reproduce.chart_pipeline import compare, diagnose, offline, online, render_cached, run
 
 NESTED = dict(
     source={"mark": "Total / Economy"},
@@ -59,7 +59,7 @@ def response(*rows):
 
 class ChartTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        env = patch.dict(os.environ, CHART_SLOT_MODE="simple")
+        env = patch.dict(os.environ, CHART_SLOT_MODE="simple", CHART_ASSERTION_MODE="structured")
         env.start()
         self.addCleanup(env.stop)
 
@@ -301,13 +301,20 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record.pop("vlm_attempts"), [bad, raw])
             self.assertEqual(record.pop("selected_vlm_attempt"), 1)
             record.pop("visual_checks")
-            self.assertEqual(record, parse_response(raw, "A", mode=mode))
+            parsed = parse_response(raw, "A", mode=mode)
+            self.assertEqual([o["slots"] for o in record["observations"]],
+                             [o["slots"] for o in parsed["observations"]])
             self.assertEqual(record["status"], "ok")
             rows = record["observations"]
             self.assertEqual(len(rows), 15)
             self.assertTrue(all("2019-21" in r["assertion"] for r in rows))
-            self.assertIn("Working | Poverty / Not living in poverty = 95%", rows[-2]["assertion"])
-            self.assertIn("Working | Poverty / Living in poverty = 5%", rows[-1]["assertion"])
+            if mode == "simple":
+                self.assertIn("Subject: Working | Metric: Poverty / Not living in poverty", rows[-2]["assertion"])
+                self.assertIn("Value: 95%", rows[-2]["assertion"])
+                self.assertIn("Value: 5%", rows[-1]["assertion"])
+            else:
+                self.assertIn("Working | Poverty / Not living in poverty = 95%", rows[-2]["assertion"])
+                self.assertIn("Working | Poverty / Living in poverty = 5%", rows[-1]["assertion"])
 
     async def test_truncation_retry_preserves_date_and_gaps(self):
         panel = dict(axis="time", metric="Rate", unit="%", columns=[2020, 2021],
@@ -377,8 +384,8 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                 observed = {(r["slots"]["visual"], r["slots"]["value"]) for r in result["observations"]}
                 self.assertEqual(observed, expected)
                 if axis == "group":
-                    self.assertIn("Israeli adults aged 50+", result["observations"][0]["assertion"])
-                    self.assertIn("Israeli adults aged 30-49", result["observations"][1]["assertion"])
+                    self.assertIn("Population: Israeli adults | Respondent group: 50+", result["observations"][0]["assertion"])
+                    self.assertIn("Respondent group: 30-49", result["observations"][1]["assertion"])
                     self.assertIn(conflict, result["observations"][0]["slots"]["qualifiers"])
 
                 if axis == "group":
@@ -584,6 +591,35 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sentence_error("52% of U.S. adults who are Postgrads prefer smaller houses.",
                                          dict(total, subject="Postgrad"), "U.S. adults"))
 
+    async def test_cached_render_modes_and_footer_without_text_model(self):
+        args = self.setup_paths()
+        args.assertion_mode = "structured"
+        slots = dict(ROW, subject="Total", metric="Smaller houses", visual="42%", qualifiers=None, value="42%")
+        vision = AsyncMock(side_effect=[
+            response(slots, dict(slots, metric="Larger houses", value="57%", visual="57%")),
+            json.dumps(dict(chart_context=dict(entities=["Total"], subtitle="People prefer ..."))),
+            json.dumps(dict(source_note="Survey of U.S. adults conducted in March.")),
+        ])
+        self.assertEqual(await run(args, vision), 0)
+        self.assertEqual(vision.await_count, 3)
+        original = (args.work / "charts.jsonl").read_bytes()
+        for mode in ("structured", "context"):
+            output = args.work.parent / mode
+            self.assertEqual(render_cached(args.work, output, mode), 0)
+            self.assertEqual(offline(output, True), 0)
+            self.assertEqual(offline(output, False), 0)
+            record = json.loads((output / "charts.jsonl").read_bytes())
+            self.assertNotIn("assertion_responses", record)
+            row = record["observations"][0]
+            self.assertEqual(row["slots"], json.loads(original)["observations"][0]["slots"])
+            self.assertEqual(row["assertion_status"], "rendered")
+            if mode == "structured":
+                self.assertEqual(row["assertion"], "Population: U.S. adults | Scope: Total | "
+                                 "Metric: People prefer ... | Answer option: Smaller houses | Value: 42%")
+            else:
+                self.assertEqual(row["assertion"], "Population: U.S. adults | Total | Smaller houses = 42% | Mark: 42%")
+        self.assertEqual((args.work / "charts.jsonl").read_bytes(), original)
+
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -671,7 +707,9 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(get_processor_for_type(registry, "image", item), processor)
         self.assertIs(get_processor_for_type(registry, "image", {}), registry["image"])
         text, info = await processor.generate_description_only(item, item_info={"doc_id": "A"})
-        self.assertIn("In 2022, 52% of U.S. adults said the economy is a top priority.", text)
+        processor.llm_model_func.assert_not_awaited()
+        self.assertIn("Metric: Economy is a top priority", text)
+        self.assertIn("Value: 52%", text)
         self.assertEqual(info["chart_status"], "ok")
         self.assertEqual(len(list((args.work / "chart_records" / "simple").glob("*.json"))), 1)
         url = processor.modal_caption_func.await_args.kwargs["messages"][1]["content"][1]["image_url"]["url"]

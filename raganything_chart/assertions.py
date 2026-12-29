@@ -1,12 +1,75 @@
-"""Generate and replay one source-bound sentence per Simple observation."""
+"""Render Simple observations or replay optional text-model sentences."""
 
 import json
+import os
 import re
 from collections import Counter
 
 from . import apply_simple_chart_context, assertion
 from .alignment import label_key
-from .simple_roles import AGE_SUFFIX, AGGREGATES, respondent
+from .simple_roles import AGE_SUFFIX, AGGREGATES, option_question, respondent
+
+RENDER_MODES = ("structured", "context")
+
+
+def assertion_mode(mode=None):
+    mode = mode or os.getenv("CHART_ASSERTION_MODE", "structured")
+    if mode not in RENDER_MODES:
+        raise ValueError(f"Expected one of {RENDER_MODES}, got {mode!r}")
+    return mode
+
+
+def render_assertions(record, mode=None):
+    """Render B or C from the same frozen slots and verified chart context."""
+    mode = assertion_mode(mode)
+    record["assertion_mode"] = mode
+    population = record.get("study_population")
+    names = record["chart_context"]["entities"]
+    prefix = [f"Population: {population}"] if population else []
+    prefix.extend(f"Entity: {name}" for name in names if name != population)
+    question = option_question(record)
+    for row in record["observations"]:
+        slots = row["slots"]
+        subject, metric = slots["subject"], slots["metric"]
+        fields = list(prefix)
+        if mode == "context":
+            fields.append(assertion(slots))
+        else:
+            age = AGE_SUFFIX.fullmatch(metric)
+            group = respondent(subject, label_key)
+            qualifiers = slots["qualifiers"] or ""
+            comparison = qualifiers.partition("Comparison row: ")[2]
+            if age and population:
+                fields.extend((f"Respondent group: {age['range']}", f"Metric: {age[1]}",
+                               f"Comparison target: {subject}"))
+            else:
+                if population and label_key(subject) in AGGREGATES:
+                    fields.append("Scope: Total")
+                elif population and (group or question) and label_key(subject) != label_key(population):
+                    label = group[1] if group and group[0] == "age" else subject
+                    fields.append(f"Respondent group: {label}")
+                elif not population or label_key(subject) != label_key(population):
+                    fields.append(f"Subject: {subject}")
+                if question:
+                    fields.extend((f"Metric: {question}", f"Answer option: {metric}"))
+                else:
+                    fields.append(f"Metric: {metric}")
+                if comparison:
+                    fields.append(f"Comparison target: {comparison}")
+                    qualifiers = qualifiers.partition("Comparison row: ")[0].rstrip(", ")
+            if qualifiers:
+                fields.append(f"Qualifiers: {qualifiers}")
+            fields.append(f"Value: {slots['value']}")
+            if slots["visual"] and slots["visual"] != slots["value"]:
+                fields.append(f"Visual: {slots['visual']}")
+        row["assertion"] = " | ".join(fields)
+        row["assertion_status"] = "rendered"
+    errors = [e for e in record["errors"] if e.get("stage") not in {"assertions", "entities"}]
+    if not names:
+        errors.append(dict(stage="entities", reason="no verified chart-wide entity"))
+    record["errors"] = errors
+    record["status"] = "failed" if not record["observations"] else "partial" if errors else "ok"
+
 
 ASSERTION_SYSTEM = """Write one standalone, grammatical sentence in the chart's language.
 Return only the sentence, no JSON, explanation, formatting or list. The input is

@@ -28,10 +28,10 @@ from pathlib import Path                  # 面向对象的路径工具（支持
 # 从项目内模块 raganything_chart 导入常量和核心提取/解析函数
 from raganything_chart import (
     MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SOURCE_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
-    enrich_simple,
+    enrich_simple, apply_simple_chart_context,
     parse_response, replay_simple_entities, replay_simple_roles, SIMPLE_EXTRACTION_VERSION, slot_mode,
 )
-from raganything_chart.assertions import ASSERTION_SYSTEM, replay_assertions
+from raganything_chart.assertions import ASSERTION_SYSTEM, RENDER_MODES, assertion_mode, replay_assertions
 
 
 def write(path, data):
@@ -249,10 +249,13 @@ def offline(work, replay):
         if choices:
             rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
             if mode == "simple":
-                if "assertion_responses" in saved:
+                if "assertion_responses" in saved or ("assertion_mode" in saved and "entity_extraction" in saved):
                     rebuilt["chart_context"] = {"entities": []}
                     rebuilt.pop("study_population", None)
                 replay_simple_entities(rebuilt, saved.get("entity_extraction"), saved.get("source_extraction"))
+                if "assertion_mode" in saved:
+                    rebuilt["assertion_mode"] = saved["assertion_mode"]
+                    apply_simple_chart_context(rebuilt)
                 if "assertion_responses" in saved:
                     replay_assertions(rebuilt, saved["assertion_responses"])
                 if "role_extraction" in saved:
@@ -268,7 +271,7 @@ def offline(work, replay):
                     raise ValueError(f"Invalid historical export for {key}")
             elif any(rebuilt.get(field) != record.get(field) for field in (
                     "observations", "extraction", "role_extraction", "role_batch_obs_ids", "assertion_responses",
-                    "chart_context", "model_study_population", "source_note_population", "study_population",
+                    "chart_context", "model_study_population", "source_note_population", "study_population", "assertion_mode",
             )):
                 raise ValueError(f"Invalid assertion in {key}")
         elif record["observations"]:
@@ -362,6 +365,47 @@ def frozen_points(work, key, sha):
     return record, cache["raw"]
 
 
+def render_cached(source, work, mode):
+    """Use one experiment's point and entity caches without loading models or images."""
+    mode = assertion_mode(mode)
+    if source.resolve() == work.resolve():
+        raise ValueError("Use a separate output directory for rendered records")
+    config = dict(schema=VERSION, slot_mode="simple", assertion_mode=mode,
+                  extraction_version=SIMPLE_EXTRACTION_VERSION, source_work=str(source.resolve()))
+    manifest = work / "manifest.json"
+    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != config:
+        raise ValueError("Output directory belongs to another experiment")
+    records = []
+    for line in (source / "charts.jsonl").read_text(encoding="utf-8").splitlines():
+        saved = json.loads(line)
+        key, sha = saved["chart_id"], saved["sha256"]
+        record, raw = frozen_points(source, key, sha)
+        cached = json.loads(Path(record["points_cache"]).read_text(encoding="utf-8"))["record"]
+        if saved != cached or "entity_extraction" not in saved:
+            raise ValueError(f"Missing or inconsistent entity cache for {key}")
+        for field in ("entity_extraction", "source_extraction", "entity_extraction_error", "source_extraction_error"):
+            if field in saved:
+                record[field] = saved[field]
+        record["chart_context"] = {"entities": []}
+        replay_simple_entities(record, saved["entity_extraction"], saved.get("source_extraction"))
+        record["assertion_mode"] = mode
+        apply_simple_chart_context(record)
+        if (record["chart_context"] != saved["chart_context"]
+                or record.get("study_population") != saved.get("study_population")):
+            raise ValueError(f"Cannot reproduce chart entities for {key}")
+        rel = f"cache/{digest([config, key, sha])}.json"
+        record.update(image=saved["image"], sha256=sha, cache=rel)
+        records.append(record)
+    if not records or len({r["chart_id"] for r in records}) != len(records):
+        raise ValueError("Empty source or duplicate chart IDs")
+    (work / "cache").mkdir(parents=True, exist_ok=True)
+    write(manifest, dump(config))
+    for record in records:
+        write(work / record["cache"], dump(dict(record=record, raw=record["vlm_attempts"])))
+        report(record)
+    return export(work, records)
+
+
 async def run(args, vision, text_model=None):
     """核心异步提取流程：扫描图片、写入 manifest、复用缓存或调用视觉模型提取并导出结果。
 
@@ -393,8 +437,8 @@ async def run(args, vision, text_model=None):
     mode = slot_mode(getattr(args, "slot_mode", None))
     reuse = getattr(args, "reuse_points", None)
     if reuse:
-        if mode != "simple" or not source.is_file() or text_model is None:
-            raise ValueError("--reuse-points requires one Simple image and a text model")
+        if mode != "simple" or not source.is_file():
+            raise ValueError("--reuse-points requires one Simple image")
         if work.resolve() == reuse.resolve():
             raise ValueError("Choose a new --work directory to preserve the source cache")
         frozen_image = source.read_bytes()
@@ -419,6 +463,8 @@ async def run(args, vision, text_model=None):
         config.update(points_cache=frozen["points_cache"], points_digest=frozen["points_digest"])
     if mode == "simple" and text_model is not None:
         config.update(text_model=args.text_model, assertion_prompt=digest(ASSERTION_SYSTEM))
+    elif mode == "simple":
+        config["assertion_mode"] = assertion_mode(getattr(args, "assertion_mode", None))
     write(work / "manifest.json", dump(config))
 
     records = []
@@ -440,12 +486,14 @@ async def run(args, vision, text_model=None):
             try:
                 if reuse:
                     record, raw = frozen, attempts
-                    await enrich_simple(record, data, vision, text_model, args.image_format)
+                    await enrich_simple(record, data, vision, text_model, args.image_format,
+                                        render_mode=config.get("assertion_mode"))
                     if digest([(row["obs_id"], row["slots"]) for row in record["observations"]]) != config["points_digest"]:
                         raise ValueError("Enrichment modified frozen observations")
                 else:
                     record = await extract(data, key, vision, retries=args.retries, log=raw,
-                                           image_format=args.image_format, mode=mode, text_model=text_model)
+                                           image_format=args.image_format, mode=mode, text_model=text_model,
+                                           render_mode=getattr(args, "assertion_mode", None))
             except Exception as exc:
                 if reuse:
                     raise
@@ -520,13 +568,15 @@ def main():
         load_dotenv(".env", override=False)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["extract", "validate", "replay", "compare", "diagnose"])
+    parser.add_argument("stage", choices=["extract", "render", "validate", "replay", "compare", "diagnose"])
     parser.add_argument("--data", type=Path, help="one chart or a directory of charts")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--reuse-points", type=Path, help="Source Simple --work for one image. Skip all point calls.")
     parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
     parser.add_argument("--model", default=os.getenv("VISION_MODEL"))
-    parser.add_argument("--text-model", default=os.getenv("LLM_MODEL"), help="Text LLM for standalone Simple assertions")
+    rendering = parser.add_mutually_exclusive_group()
+    rendering.add_argument("--assertion-mode", choices=RENDER_MODES, help="Simple C (structured, default) or B (context)")
+    rendering.add_argument("--text-model", help="Opt in to legacy per-point text generation for extract")
     parser.add_argument("--host", default=os.getenv("LLM_BINDING_HOST"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--slot-mode", choices=MODES, help="Override CHART_SLOT_MODE for extract")
@@ -538,6 +588,10 @@ def main():
     parser.add_argument("--retry-partial", action="store_true")
     args = parser.parse_args()
 
+    if args.stage == "render":
+        if not args.data or args.text_model or args.reuse_points or args.slot_mode == "hierarchical":
+            parser.error("render requires --data pointing to a Simple experiment directory")
+        return render_cached(args.data, args.work, args.assertion_mode)
     if args.stage == "diagnose":
         return diagnose(args.work, args.limit)
     if args.stage == "compare":
@@ -549,7 +603,7 @@ def main():
     if not args.data or not args.host or not args.model:
         parser.error("extract requires --data, --host and --model (or LLM_BINDING_HOST and VISION_MODEL)")
     if slot_mode(args.slot_mode) == "simple" and not args.text_model:
-        parser.error("Simple extract requires --text-model or LLM_MODEL")
+        args.assertion_mode = assertion_mode(args.assertion_mode)
     if args.retries < 0 or args.max_tokens < 1 or (args.limit is not None and args.limit < 1):
         parser.error("Invalid retries, max-tokens or limit")
     return asyncio.run(online(args))

@@ -4,6 +4,7 @@ import re
 
 from .alignment import align_observations, label_key
 from .chart_graph import build_simple_graph
+from .simple_roles import option_question
 
 
 async def merge_chart_results(merge, **kwargs):
@@ -36,6 +37,11 @@ async def chart_chunk_results(rag, info, chunk_id, chunk):
     context = dict(info.get("_chart_context", {}))
     if record.get("study_population") and not context.get("study_population"):
         context.setdefault("population", record["study_population"])
+    if record.get("assertion_mode") and (question := option_question(record)):
+        context.setdefault("metric", question)
+        context.setdefault("subject_role", "group")
+        context.setdefault("answers", {row["slots"]["metric"]: row["slots"]["metric"]
+                                       for row in record["observations"]})
     contexts = {chart_id: context}
     observations = [
         dict(row, chart_id=chart_id, slot_mode=record["slot_mode"], image=record["image"])

@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from raganything_chart import image_payload, SIMPLE_EXTRACTION_VERSION, slot_mode, VERSION
+from raganything_chart.assertions import assertion_mode
 from reproduce.chart_expand import by_id
 from reproduce.chart_mrag import bind, export, read_corpus, records, save, score
 from reproduce.chart_pipeline import dump, write
@@ -231,7 +232,7 @@ async def run(args):
         [hashlib.sha256(Path(item["img_path"]).read_bytes()).hexdigest()
          for item in corpus.values() if item["type"] == "image"],
         chart_context, args.reviewed_context,
-        SIMPLE_EXTRACTION_VERSION,
+        SIMPLE_EXTRACTION_VERSION, assertion_mode() if slot_mode() == "simple" else None,
     ]).encode()).hexdigest()
     with sqlite3.connect(args.work / "run.sqlite") as state:
         state.execute("CREATE TABLE IF NOT EXISTS records(stage TEXT,id TEXT,value TEXT,PRIMARY KEY(stage,id))")
@@ -243,6 +244,8 @@ async def run(args):
         chunk_sources = await index_corpus(rag, corpus, args.data, chart_context)
         graphs, node_sources = await inventory(rag.lightrag, chunk_sources)
         graphs["context_mode"] = "reviewed" if args.reviewed_context else "model_only"
+        if slot_mode() == "simple":
+            graphs["assertion_mode"] = assertion_mode()
         write(args.work / "graph.json", json.dumps(graphs, ensure_ascii=False, indent=2) + "\n")
         print(f"Indexed {len(chunk_sources)} chunks. See {args.work / 'graph.json'}", flush=True)
         images = {}

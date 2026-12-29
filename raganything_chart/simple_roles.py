@@ -22,6 +22,25 @@ GROUP_PATTERNS = {
 AGE = r"(?:ages?\s+)?(?P<range>\d+-\d+|\d+\+)"
 AGGREGATES = {"total", "overall", "all"}
 AGE_SUFFIX = re.compile(r"(.+?)\s+among\s+(" + AGE + r")", re.I)
+
+
+def option_question(record):
+    """Identify a shared, unfinished survey question with multiple answers per row."""
+    subtitle = record.get("entity_evidence", {}).get("subtitle") or ""
+    if not record.get("study_population") or not subtitle.endswith(("...", "…")):
+        return None
+    options = {}
+    for row in record["observations"]:
+        slots = row["slots"]
+        if AGE_SUFFIX.fullmatch(slots["metric"]) or slots["metric"].startswith(subtitle):
+            return None
+        options.setdefault(slots["subject"], set()).add(slots["metric"])
+    choices = next(iter(options.values()), set())
+    if len(choices) > 1 and all(values == choices for values in options.values()):
+        return subtitle
+    return None
+
+
 ROLE_FIELDS = {"metric", "respondent_group", "evaluation_target", "answer_option"}
 ROLE_BATCH_SIZE = 12
 def role_batches(record):

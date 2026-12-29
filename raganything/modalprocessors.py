@@ -1108,6 +1108,7 @@ class ChartModalProcessor(ImageModalProcessor):
         import hashlib
 
         from raganything_chart import digest, extract, slot_mode
+        from raganything_chart.assertions import assertion_mode
 
         mode = slot_mode()
         info = item_info or {}
@@ -1127,7 +1128,7 @@ class ChartModalProcessor(ImageModalProcessor):
             record = await extract(
                 image_data, chart_id, self.modal_caption_func, context=context,
                 doc_id=info.get("doc_id"), page_idx=info.get("page_idx"), mode=mode,
-                image_format="jpeg", text_model=self.llm_model_func, log=raw,
+                image_format="jpeg", render_mode=assertion_mode() if mode == "simple" else None, log=raw,
             )
             record["sha256"] = hashlib.sha256(image_data).hexdigest()
         except (ValueError, OSError) as exc:

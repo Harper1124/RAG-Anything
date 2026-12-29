@@ -24,38 +24,10 @@ AGGREGATES = {"total", "overall", "all"}
 AGE_SUFFIX = re.compile(r"(.+?)\s+among\s+(" + AGE + r")", re.I)
 ROLE_FIELDS = {"metric", "respondent_group", "evaluation_target", "answer_option"}
 ROLE_BATCH_SIZE = 12
-ROLE_SYSTEM = """Normalize chart roles using only the supplied data. Return strict
-JSON with two keys, population (string or null) and roles (object).
-Choose the exact chart_entities name for the population surveyed, preferring
-source_note_population when supplied. Copy every key of the input points object
-exactly into the output roles object. Each key identifies one point.
-A point mapping is null if uncertain, otherwise an object with all four keys:
-metric, respondent_group, evaluation_target, answer_option. Use null for absent roles.
-Every non-null point label must be an exact contiguous quote from that point's
-subject, metric, qualifiers or visual, excluding its printed value. Use the
-measured topic for metric. Keep the group answering separate from whom or what
-they evaluate and which option they select. A group after 'among' is usually
-the respondent group. Total is not a subgroup. For a comparison row, keep the
-compared parties as evaluation_target. If only an answer label names the
-measurement, metric may be null. Do not return readings, dates, sources, new
-points or corrections. Never infer a population from a subgroup alone.
-"""
-
-
 def role_batches(record):
     rows = record["observations"]
     for start in range(0, len(rows), ROLE_BATCH_SIZE):
         yield {f"p{i}": row for i, row in enumerate(rows[start:start + ROLE_BATCH_SIZE], start + 1)}
-
-
-def role_request(record, context, batch):
-    return json.dumps(dict(
-        chart_entities=record["chart_context"]["entities"],
-        source_note_population=record.get("source_note_population"),
-        entity_evidence=record.get("entity_evidence"), chart_text=context,
-        points={key: {name: row["slots"][name] for name in ("subject", "metric", "qualifiers", "visual")}
-                for key, row in batch.items()},
-    ), ensure_ascii=False, separators=(",", ":"))
 
 
 def _unique_object(items):

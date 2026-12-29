@@ -370,7 +370,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["study_population"], population)
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(vision.await_count, 3)
-                self.assertNotIn("Do not copy this context.", vision.await_args_list[0].args[0])
+                self.assertNotIn("Do not copy this context.", vision.await_args_list[-1].args[0])
                 self.assertIn(TABLE_RETRY, vision.await_args_list[1].args[0])
                 expected = {(f"{row} / {column}", f"{value}%")
                             for row, cells in values.items() for column, value in zip(columns, cells)}
@@ -402,47 +402,49 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                     initial_raw, json.dumps(metadata)]
                 vision = AsyncMock(side_effect=replies)
 
-                async def map_roles(prompt, **kwargs):
-                    evidence = json.loads(prompt)
-                    self.assertEqual(evidence["chart_entities"], [population])
+                async def write_sentence(prompt, **kwargs):
+                    request = json.loads(prompt)
+                    self.assertEqual(request["chart_context"]["population"], population)
                     self.assertNotIn("data:image", prompt)
-                    mapped = {}
-                    for obs_id, point in evidence["points"].items():
-                        if axis == "group":
-                            mapped[obs_id] = dict(metric=point["metric"], respondent_group=point["subject"],
-                                                  evaluation_target=point["visual"].split(" / ")[0], answer_option=None)
-                        else:
-                            mapped[obs_id] = dict(metric=None, evaluation_target=None, answer_option=point["metric"],
-                                                  respondent_group=None if point["subject"] == "Total" else point["subject"])
-                    return json.dumps(dict(population=population, roles=mapped))
+                    point = request["point"]
+                    if axis == "group":
+                        age = point["subject"].removeprefix("Ages ")
+                        target = point["visual"].split(" / ")[0]
+                        return (f"Among Israeli adults aged {age}, {point['value']} say conflicts "
+                                f"between {target} are very strong or strong.")
+                    group = point["subject"]
+                    return f"Among U.S. adults ({group}), {point['value']} prefer homes described as {point['metric']}."
 
-                text_model = AsyncMock(side_effect=map_roles)
+                text_model = AsyncMock(side_effect=write_sentence)
                 image = probe.parents[2].parent / "data/chart-mrag/chart-mrag-00001-00003/images" / (chart_id + ".png")
                 result = await extract(image.read_bytes() if image.is_file() else PNG, chart_id, vision,
                                        mode="simple", image_format="jpeg", text_model=text_model)
                 self.assertEqual(vision.await_count, len(replies))
-                self.assertEqual(text_model.await_count, 1 if axis == "group" else 4)
+                self.assertEqual(text_model.await_count, 12 if axis == "group" else 44)
                 self.assertNotIn("chart_context", vision.await_args_list[0].args[0])
-                self.assertEqual([obs_id for batch in result["role_batch_obs_ids"] for obs_id in batch.values()],
+                self.assertEqual(list(result["assertion_responses"]),
                                  [row["obs_id"] for row in result["observations"]])
                 self.assertEqual(result["status"], "ok", result["errors"])
+                for row in result["observations"]:
+                    self.assertEqual(row["assertion_status"], "generated")
+                    self.assertEqual(row["assertion"], result["assertion_responses"][row["obs_id"]])
                 self.assertEqual(result["chart_context"]["entities"], [population])
-                self.assertEqual(result["model_study_population"], population)
+                self.assertEqual(result["study_population"], population)
                 self.assertEqual(result["vlm_attempts"], replies[:-1])
                 self.assertTrue(result["visual_checks"][0]["entity_checks"])
                 if axis == "group":
                     self.assertIn("possible missing legend cells", vision.await_args_list[1].args[0])
-                    points = {(r["roles"]["evaluation_target"], r["roles"]["respondent_group"], r["slots"]["value"])
+                    points = {(r["slots"]["visual"].split(" / ")[0], r["slots"]["subject"], r["slots"]["value"])
                               for r in result["observations"]}
                     self.assertEqual(points, {(row, col, f"{value}%") for row, cells in values.items()
                                               for col, value in zip(columns, cells)})
                     for row, age, percent in zip(result["observations"], ("50+", "30-49"), (55, 60)):
                         self.assertIn(f"Israeli adults aged {age}", row["assertion"])
-                        self.assertIn(f"= {percent}%", row["assertion"])
+                        self.assertIn(f"{percent}% say conflicts", row["assertion"])
                         self.assertIn(conflict, row["assertion"])
                 else:
-                    points = {((r["roles"]["respondent_group"] or "Total").removeprefix("Ages "),
-                               r["roles"]["answer_option"], r["slots"]["value"])
+                    points = {(r["slots"]["subject"].removeprefix("Ages "),
+                               r["slots"]["metric"], r["slots"]["value"])
                               for r in result["observations"]}
                     self.assertEqual(points, {(row.removeprefix("Ages "), col, f"{value}%") for row, cells in values.items()
                                               for col, value in zip(columns, cells)})
@@ -464,10 +466,10 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("chart_context", vision.await_args_list[1].args[0])
                     self.assertEqual(result["visual_checks"][0]["errors"][0]["expected_cells"], 12)
                     self.assertEqual(result["chart_context"]["entities"], ["Israeli adults"])
-                    self.assertEqual(result["model_study_population"], "Israeli adults")
+                    self.assertEqual(result["study_population"], "Israeli adults")
                     self.assertEqual(len(result["observations"]), 12)
 
-    async def test_role_replay_rejects_changed_value_and_unseen_group(self):
+    async def test_sentence_replay_rejects_changed_value_and_unseen_group(self):
         args = self.setup_paths()
         args.text_model = "mock-text"
         rows = [dict(ROW, subject="Religious and non-religious people", metric=f"Strong conflicts among {age}",
@@ -475,38 +477,54 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                 for age, value in (("50+", "55%"), ("30-49", "60%"), ("18-29", "67%"))]
         raw = json.dumps(dict(chart_context={"entities": ["Israeli adults"]}, observations=rows))
 
-        async def map_roles(prompt, **kwargs):
-            points = json.loads(prompt)["points"]
-            roles = {obs_id: dict(metric="Strong conflicts", respondent_group=age,
-                                  evaluation_target=point["subject"], answer_option=None)
-                     for (obs_id, point), age in zip(points.items(), ("50+", "30-49", "18-29"))}
-            ids = list(roles)
-            roles[ids[1]]["value"] = "99%"
-            roles[ids[2]]["respondent_group"] = "65+"
-            return json.dumps(dict(population="Israeli adults", roles=roles))
-
-        vision, text = AsyncMock(return_value=raw), AsyncMock(side_effect=map_roles)
+        sentences = [
+            f"In 2023, {value} of Israeli adults aged {age} saw strong conflicts between Religious and non-religious people."
+            for age, value in (("50+", "55%"), ("30-49", "99%"), ("65+", "67%"))
+        ]
+        vision, text = AsyncMock(return_value=raw), AsyncMock(side_effect=sentences)
         self.assertEqual(await run(args, vision, text), 0)
         self.assertEqual(offline(args.work, True), 0)
         self.assertEqual(offline(args.work, False), 0)
         chart = json.loads((args.work / "charts.jsonl").read_text(encoding="utf-8"))
         first, second, third = chart["observations"]
         self.assertEqual(chart["status"], "partial")
-        self.assertEqual(first["role_status"], "resolved")
+        self.assertEqual(first["assertion_status"], "generated")
         self.assertIn("Israeli adults aged 50+", first["assertion"])
         self.assertIn("2023", first["assertion"])
-        before = parse_response(raw, "a.png")["observations"]
+        before = parse_response(json.dumps(dict(observations=rows)), "a.png")["observations"]
         for original, held in zip(before[1:], (second, third)):
-            self.assertEqual(held["role_status"], "needs_review")
+            self.assertEqual(held["assertion_status"], "needs_review")
             self.assertEqual({k: held[k] for k in original}, original)
 
         missing_population = json.dumps(dict(chart_context={"entities": ["50+"]}, observations=rows))
         metadata = json.dumps(dict(chart_context={"entities": ["50+"]}))
         vision = AsyncMock(side_effect=[missing_population, metadata])
-        result = await extract(PNG, "a.png", vision, text_model=text)
+        result = await extract(PNG, "a.png", vision, text_model=AsyncMock(return_value="UNKNOWN"))
         self.assertNotIn("study_population", result)
-        self.assertTrue(all(row["role_status"] == "needs_review" for row in result["observations"]))
-        self.assertIn("population lacks chart-wide evidence", [e["reason"] for e in result["errors"]])
+        self.assertTrue(all(row["assertion_status"] == "needs_review" for row in result["observations"]))
+        self.assertIn("no verified chart-wide entity", [e["reason"] for e in result["errors"]])
+
+    async def test_sentence_checks_period_option_and_independent_entity_failure(self):
+        from raganything_chart.assertions import sentence_error
+
+        self.assertIsNotNone(sentence_error(
+            "In 2021, 52% of U.S. adults said the economy is a top priority.", ROW, "U.S. adults"
+        ))
+        self.assertIsNotNone(sentence_error(
+            "In 2022, 52% of U.S. adults said the economy is not a top priority.", ROW, "U.S. adults"
+        ))
+        housing = dict(ROW, subject="Urban", metric="Smaller and closer to each other",
+                       qualifiers=None, value="57%")
+        self.assertIsNotNone(sentence_error(
+            "Among Urban U.S. adults, 57% prefer houses that are larger and farther apart.", housing, "U.S. adults"
+        ))
+        vision = AsyncMock(side_effect=[response(ROW), RuntimeError("entity reader unavailable")])
+        sentence = "In 2022, 52% of U.S. adults said the economy is a top priority."
+        record = await extract(PNG, "A", vision, text_model=AsyncMock(return_value=sentence))
+        self.assertEqual(record["chart_context"], {"entities": []})
+        self.assertEqual(record["status"], "partial")
+        self.assertEqual(record["observations"][0]["assertion"], sentence)
+        self.assertIn("entity reader unavailable", record["entity_extraction_error"])
 
     def setup_paths(self):
         tmp = tempfile.TemporaryDirectory()
@@ -555,10 +573,8 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
             if body["model"] == args.text_model:
                 self.assertIsInstance(content, str)
                 evidence = json.loads(content)
-                obs_id = next(iter(evidence["points"]))
-                reply = json.dumps(dict(population=None, roles={obs_id: dict(
-                    metric=ROW["metric"], respondent_group=None, evaluation_target=ROW["subject"], answer_option=None,
-                )}))
+                self.assertEqual(evidence["point"], ROW)
+                reply = "In 2022, 52% of U.S. adults said the economy is a top priority."
             else:
                 url = content[1]["image_url"]["url"]
                 self.assertTrue(url.startswith("data:image/png;base64,"))
@@ -573,7 +589,7 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                                     http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
         with patch("openai.AsyncOpenAI", return_value=client):
             self.assertEqual(await online(args), 0)
-        self.assertEqual(models, [args.model, args.text_model])
+        self.assertEqual(models, [args.model, args.model, args.text_model])
         self.assertEqual(offline(args.work, False), 0)
 
     @unittest.skipUnless(importlib.util.find_spec("lightrag"), "requires RAG-Anything dependencies")
@@ -589,15 +605,15 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
         processor = ChartModalProcessor.__new__(ChartModalProcessor)
         processor.lightrag = SimpleNamespace(working_dir=args.work)
         processor.modal_caption_func = AsyncMock(return_value=response(ROW))
-        processor.llm_model_func = AsyncMock(return_value=json.dumps(dict(population=None, roles={"p1": dict(
-            metric=ROW["metric"], respondent_group=None, evaluation_target=ROW["subject"], answer_option=None,
-        )})))
+        processor.llm_model_func = AsyncMock(
+            return_value="In 2022, 52% of U.S. adults said the economy is a top priority."
+        )
         item = {"type": "image", "img_path": str(image), "is_chart": True, "chart_id": "test"}
         registry = {"image": object(), "chart": processor}
         self.assertIs(get_processor_for_type(registry, "image", item), processor)
         self.assertIs(get_processor_for_type(registry, "image", {}), registry["image"])
         text, info = await processor.generate_description_only(item, item_info={"doc_id": "A"})
-        self.assertIn("52%", text)
+        self.assertIn("In 2022, 52% of U.S. adults said the economy is a top priority.", text)
         self.assertEqual(info["chart_status"], "ok")
         self.assertEqual(len(list((args.work / "chart_records" / "simple").glob("*.json"))), 1)
         url = processor.modal_caption_func.await_args.kwargs["messages"][1]["content"][1]["image_url"]["url"]

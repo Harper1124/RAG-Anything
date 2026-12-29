@@ -5,7 +5,7 @@ import unicodedata
 from collections import defaultdict
 
 from . import MODES, digest
-from .simple_roles import extract_simple_roles, respondent
+from .simple_roles import AGE_SUFFIX, extract_simple_roles, respondent
 
 KINDS = ("subject", "metric", "answer_category", "respondent_group", "evaluation_target")
 GENERIC_SUBJECT = re.compile(
@@ -137,6 +137,14 @@ def align_observations(observations, *, namespace, aliases=(), charts=None, cont
                 subject, metric, answer, groups, errors = extract_simple_roles(
                     subject, metric, slots["qualifiers"], context, label_key,
                 )
+                if "assertion_status" in row:
+                    provenance["assertion_status"] = row["assertion_status"]
+                    comparison = (slots["qualifiers"] or "").partition("Comparison row: ")[2]
+                    if comparison:
+                        evaluation_target = comparison
+                    elif AGE_SUFFIX.fullmatch(slots["metric"]) and context.get("population"):
+                        evaluation_target = slots["subject"]
+                        subject = context["population"]
             else:
                 subject, metric, answer, groups = reviewed
                 provenance["extraction_origin"] = "reviewed_image_transcription"

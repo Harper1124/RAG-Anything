@@ -46,16 +46,12 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             return np.tile([1.0, 0.0, 0.0, 0.0], (len(texts), 1))
 
         async def text_model(prompt, **kwargs):
-            from raganything_chart.simple_roles import ROLE_SYSTEM
+            from raganything_chart.assertions import ASSERTION_SYSTEM
 
-            if kwargs.get("system_prompt") == ROLE_SYSTEM:
-                evidence = json.loads(prompt)
-                self.assertEqual(evidence["chart_entities"], ["Canadian adults"])
-                return json.dumps(dict(population="Canadian adults", roles={
-                    obs_id: dict(metric=point["metric"], respondent_group=point["subject"],
-                                 evaluation_target=None, answer_option=None)
-                    for obs_id, point in evidence["points"].items()
-                }))
+            if kwargs.get("system_prompt") == ASSERTION_SYSTEM:
+                point = json.loads(prompt)["point"]
+                age = point["subject"].removeprefix("Ages ")
+                return f"In 2024, {point['value']} of Canadian adults aged {age} reported {point['metric']}."
             if kwargs.get("keyword_extraction") or "high_level_keywords" in prompt:
                 return json.dumps(dict(high_level_keywords=["Community survey"],
                                        low_level_keywords=["Canadian adults"]))
@@ -67,6 +63,8 @@ class NativeChartIngestTest(unittest.IsolatedAsyncioTestCase):
             )
 
         async def vision(prompt, **kwargs):
+            if "Context: " not in prompt:
+                return json.dumps(dict(chart_context={"entities": ["Canadian adults"]}))
             context = json.loads(prompt.split("Context: ", 1)[1])
             transit = context["image_caption"] == ["transit"]
             return json.dumps(dict(incomplete=False, chart_context={"entities": ["Canadian adults"]},

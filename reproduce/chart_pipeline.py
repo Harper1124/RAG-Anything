@@ -30,7 +30,7 @@ from raganything_chart import (
     MODES, PROMPTS, SIMPLE_ENTITIES_PROMPT, SYSTEM, TABLE_RETRY, VERSION, digest, extract,
     parse_response, replay_simple_entities, replay_simple_roles, SIMPLE_EXTRACTION_VERSION, slot_mode,
 )
-from raganything_chart.simple_roles import ROLE_SYSTEM
+from raganything_chart.assertions import ASSERTION_SYSTEM, replay_assertions
 
 
 def write(path, data):
@@ -248,13 +248,18 @@ def offline(work, replay):
         if choices:
             rebuilt = max(choices, key=lambda r: (r["status"] == "ok", len(r["observations"])))
             if mode == "simple":
+                if "assertion_responses" in saved:
+                    rebuilt["chart_context"] = {"entities": []}
+                    rebuilt.pop("study_population", None)
                 replay_simple_entities(rebuilt, saved.get("entity_extraction"))
+                if "assertion_responses" in saved:
+                    replay_assertions(rebuilt, saved["assertion_responses"])
                 if "role_extraction" in saved:
                     replay_simple_roles(rebuilt, saved["role_extraction"])
             if replay:
                 record.update(rebuilt)
             elif any(rebuilt.get(field) != record.get(field) for field in (
-                    "observations", "extraction", "role_extraction", "role_batch_obs_ids",
+                    "observations", "extraction", "role_extraction", "role_batch_obs_ids", "assertion_responses",
                     "chart_context", "model_study_population", "source_note_population",
             )):
                 raise ValueError(f"Invalid assertion in {key}")
@@ -373,7 +378,7 @@ async def run(args, vision, text_model=None):
     if mode == "simple":
         config["extraction_version"] = SIMPLE_EXTRACTION_VERSION
     if mode == "simple" and text_model is not None:
-        config.update(text_model=args.text_model, role_prompt=digest(ROLE_SYSTEM))
+        config.update(text_model=args.text_model, assertion_prompt=digest(ASSERTION_SYSTEM))
     write(work / "manifest.json", dump(config))
 
     records = []
@@ -472,7 +477,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--other-work", type=Path, help="Second experiment for compare")
     parser.add_argument("--model", default=os.getenv("VISION_MODEL"))
-    parser.add_argument("--text-model", default=os.getenv("LLM_MODEL"), help="Text LLM for Simple role mapping")
+    parser.add_argument("--text-model", default=os.getenv("LLM_MODEL"), help="Text LLM for standalone Simple assertions")
     parser.add_argument("--host", default=os.getenv("LLM_BINDING_HOST"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--slot-mode", choices=MODES, help="Override CHART_SLOT_MODE for extract")

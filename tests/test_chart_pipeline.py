@@ -648,6 +648,37 @@ class ChartTests(unittest.IsolatedAsyncioTestCase):
                                max_tokens=4096, host="https://mock.invalid/v1",
                                force=False, retry_partial=False, retries=0, image_format="auto")
 
+    async def test_first_pass_prompt_comparison(self):
+        import hashlib
+        from reproduce.chart_prompt_probe import HISTORICAL, run as probe
+
+        self.assertEqual(hashlib.sha256(HISTORICAL.encode()).hexdigest(),
+                         "71384e6758add04ebf8e3372b766fa209ae320d19d881630bd7c1e75c76db50b")
+        args = self.setup_paths()
+        raw = json.dumps(dict(chart_context=dict(entities=["Group A"], title="<script>"),
+                              observations=[dict(ROW, subject="Group A"), dict(ROW, subject="Group B")]))
+        complete = AsyncMock(side_effect=[(response(ROW), "stop"), ("{", "length"), (raw, "stop")])
+        result = await probe(args.data, args.work, complete, dict(model="mock"))
+        self.assertEqual(complete.await_count, 3)
+        requests = [call.args[0][1]["content"] for call in complete.await_args_list]
+        self.assertEqual(len({req[1]["image_url"]["url"] for req in requests}), 1)
+        self.assertTrue(requests[0][1]["image_url"]["url"].startswith("data:image/jpeg;"))
+        self.assertEqual(requests[1][0]["text"], PROMPTS["simple"] + "Context: {}")
+        self.assertIn("point-level entity", requests[2][0]["text"])
+        self.assertIn("title and subtitle", requests[2][0]["text"])
+        arms = result["a.png"]
+        self.assertEqual(arms["p2_current"]["status"], "failed")
+        self.assertEqual(arms["p3_joint"]["raw_chart_context"]["entities"], ["Group A"])
+        self.assertEqual(arms["p3_joint"]["subjects"], ["Group A", "Group B"])
+        saved = json.loads((args.work / "p3_joint/a.png.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["raw"], raw)
+        self.assertEqual(saved["record"]["chart_context"]["entities"], [])
+        self.assertNotIn("<script>", (args.work / "review.html").read_text(encoding="utf-8"))
+        self.assertEqual(await probe(args.data, args.work, complete, dict(model="mock")), result)
+        self.assertEqual(complete.await_count, 3)
+        with self.assertRaises(ValueError):
+            await probe(args.data, args.work, complete, dict(model="changed"))
+
     async def test_compressed_line_cache_recovery_and_rendering(self):
         from raganything_chart.native import chart_chunk_results
         from reproduce.chart_pipeline import cached_charts

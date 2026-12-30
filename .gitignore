@@ -93,3 +93,4 @@ data/chart-mrag/
 docs/
 *.md
 data/
+tests/

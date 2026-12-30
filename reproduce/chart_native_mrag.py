@@ -218,6 +218,43 @@ async def answer(rag, question, corpus, charts, texts, images):
     return (value or "").strip() or "Insufficient evidence."
 
 
+def summarize(results, questions, gold, refs):
+    reports = {}
+    for scope in ("all", "charts_only", "charts_and_text"):
+        wanted = [qid for qid in questions if scope == "all" or gold[qid]["scope"] == scope]
+        reports[scope] = {
+            arm: dict(total=len(wanted),
+                      questions_with_full_budget=sum(
+                          len(pred[k]["charts"]) == len(pred[k]["paragraphs"]) == LIMIT for k in wanted
+                      ),
+                      complete_evidence=sum(set(refs[k]["gt_keypoints"]) <= set(pred[k]["retrieved"])
+                                            for k in wanted),
+                      chart_complete=sum(set(gold[k]["subset_chart_ids"]) <= set(pred[k]["charts"])
+                                         for k in wanted),
+                      text_complete=sum(bool(gold[k]["text_evidence_ids"])
+                                        and set(gold[k]["text_evidence_ids"]) <= set(pred[k]["paragraphs"])
+                                        for k in wanted),
+                      correct=sum(grades[k]["metrics"]["correctness"] for k in wanted),
+                      with_selected_shared_population=sum(bool(pred[k]["native_paths"].get("selected_shared_populations"))
+                                                          for k in wanted),
+                      with_selected_cross_chart_path=sum(bool(pred[k]["native_paths"].get("selected_shared_entities"))
+                                                         for k in wanted),
+                      with_selected_cross_modal_path=sum(bool(pred[k]["native_paths"].get("selected_text_bridges"))
+                                                         for k in wanted),
+                      with_selected_gold_cross_modal_path=sum(any(
+                          set(gold[k]["subset_chart_ids"]) & set(pred[k]["charts"]) & set(p["charts"])
+                          and set(gold[k]["text_evidence_ids"]) & set(pred[k]["paragraphs"]) & set(p["paragraphs"])
+                          for p in pred[k]["native_paths"].get("selected_text_bridges", [])
+                      ) for k in wanted))
+            for arm, (pred, grades) in results.items()
+        }
+        for metrics in reports[scope].values():
+            total = metrics["total"]
+            metrics["complete_evidence_rate"] = metrics["complete_evidence"] / total if total else None
+            metrics["answer_accuracy"] = metrics["correct"] / total if total else None
+    return reports
+
+
 async def run(args):
     from dotenv import load_dotenv
 
@@ -305,7 +342,7 @@ async def run(args):
         write(args.work / "graph.json", json.dumps(graphs, ensure_ascii=False, indent=2) + "\n")
         print(f"Indexed {len(chunk_sources)} chunks. See {args.work / 'graph.json'}", flush=True)
         images = {}
-        reports, results = {}, {}
+        results = {}
         for arm in arms:
             directory = args.work / arm
             directory.mkdir(exist_ok=True)
@@ -329,42 +366,15 @@ async def run(args):
                                                  native_paths=paths))
                     print(arm, qid, len(charts), len(texts), flush=True)
                 export(db, "answers", directory)
+                if args.answers_only:
+                    continue
                 # An earlier limited run may have scored a prefix already. Bind
                 # the judge to the full question set so expanding --limit is resumable.
                 await score(SimpleNamespace(work=directory), db, refs)
                 results[arm] = (records(db, "answers"), records(db, "scores"))
-        for scope in ("all", "charts_only", "charts_and_text"):
-            wanted = [qid for qid in questions if scope == "all" or gold[qid]["scope"] == scope]
-            reports[scope] = {
-                arm: dict(total=len(wanted),
-                          questions_with_full_budget=sum(
-                              len(pred[k]["charts"]) == len(pred[k]["paragraphs"]) == LIMIT for k in wanted
-                          ),
-                          complete_evidence=sum(set(refs[k]["gt_keypoints"]) <= set(pred[k]["retrieved"])
-                                                for k in wanted),
-                          chart_complete=sum(set(gold[k]["subset_chart_ids"]) <= set(pred[k]["charts"])
-                                             for k in wanted),
-                          text_complete=sum(bool(gold[k]["text_evidence_ids"])
-                                            and set(gold[k]["text_evidence_ids"]) <= set(pred[k]["paragraphs"])
-                                            for k in wanted),
-                          correct=sum(grades[k]["metrics"]["correctness"] for k in wanted),
-                          with_selected_shared_population=sum(bool(pred[k]["native_paths"].get("selected_shared_populations"))
-                                                              for k in wanted),
-                          with_selected_cross_chart_path=sum(bool(pred[k]["native_paths"].get("selected_shared_entities"))
-                                                             for k in wanted),
-                          with_selected_cross_modal_path=sum(bool(pred[k]["native_paths"].get("selected_text_bridges"))
-                                                             for k in wanted),
-                          with_selected_gold_cross_modal_path=sum(any(
-                              set(gold[k]["subset_chart_ids"]) & set(pred[k]["charts"]) & set(p["charts"])
-                              and set(gold[k]["text_evidence_ids"]) & set(pred[k]["paragraphs"]) & set(p["paragraphs"])
-                              for p in pred[k]["native_paths"].get("selected_text_bridges", [])
-                          ) for k in wanted))
-                for arm, (pred, grades) in results.items()
-            }
-            for metrics in reports[scope].values():
-                total = metrics["total"]
-                metrics["complete_evidence_rate"] = metrics["complete_evidence"] / total if total else None
-                metrics["answer_accuracy"] = metrics["correct"] / total if total else None
+        if args.answers_only:
+            return
+        reports = summarize(results, questions, gold, refs)
         write(args.work / "comparison.json", json.dumps(reports, indent=2) + "\n")
         print(dump(reports))
     finally:
@@ -375,6 +385,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("data", "work"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--answers-only", action="store_true", help="Export answers and skip the legacy judge")
     parser.add_argument("--bm25", type=Path)
     parser.add_argument("--fusion", type=Path)
     parser.add_argument("--frozen-charts", type=Path, help="Shared Simple extraction snapshot for native indexing")

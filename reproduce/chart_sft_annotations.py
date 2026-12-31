@@ -2,13 +2,14 @@
 
 import argparse
 import base64
+import csv
 from datetime import datetime, timezone
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import re
-from urllib.error import HTTPError, URLError
+import subprocess
 from urllib.request import Request, urlopen
 
 from reproduce.chart_observation_eval import location, parse_output, read_jsonl, valid_output, write_json
@@ -36,6 +37,12 @@ row, and every legend category, including those whose visual order varies by row
 Then enumerate every printed cell, even if it is a minority response. Traverse every
 row and panel before setting incomplete to false. Leave out unlabelled segments.
 Preserve the chart's language and reading order."""
+OCR_INSTRUCTION = (
+    "If an OCR transcript is attached, treat it as fallible evidence. Use coordinates to locate text "
+    "and verify each reading, legend binding, and unit against the image. "
+    "Each printed in-scope reading yields one observation, even when the same number occurs elsewhere. "
+    "Axis ticks, footnote numbers, and unlabelled marks are not readings."
+)
 CHECKS = frozenset(("coverage", "numeric_units", "object_binding", "visual_binding", "measurement_semantics"))
 JSON_FENCE = re.compile(r"```(?:json)?[^\S\r\n]*\r?\n(.*?)\r?\n```", re.I | re.S)
 
@@ -49,6 +56,8 @@ def assess_teacher_response(response, expected_count=None):
     except (ValueError, TypeError):
         annotation = None
     valid = valid_output(annotation)
+    raw_rows = annotation.get("observations") if isinstance(annotation, dict) else None
+    observation_count = len(raw_rows) if isinstance(raw_rows, list) else 0
     rows = annotation["observations"] if valid else []
     issues = []
     if choice.get("finish_reason") != "stop":
@@ -59,10 +68,10 @@ def assess_teacher_response(response, expected_count=None):
         issues.append("incomplete_annotation")
     if len({location(row) for row in rows}) != len(rows):
         issues.append("duplicate_location")
-    if expected_count is not None and len(rows) != expected_count:
+    if expected_count is not None and observation_count != expected_count:
         issues.append("unexpected_observation_count")
     return dict(annotation=annotation, finish_reason=choice.get("finish_reason"),
-                json_fence_removed=fenced is not None, observation_count=len(rows),
+                json_fence_removed=fenced is not None, observation_count=observation_count,
                 expected_count=expected_count, qc_issues=issues, qc_pass=not issues)
 
 
@@ -163,7 +172,7 @@ def export(args):
     })
 
 
-def image_url(path):
+def image_png(path):
     from PIL import Image, ImageOps
 
     with Image.open(path) as img:
@@ -172,7 +181,51 @@ def image_url(path):
     rgb.paste(rgba, mask=rgba.getchannel("A"))
     with BytesIO() as buffer:
         rgb.save(buffer, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        return buffer.getvalue()
+
+
+def ocr_words(tsv, width, height, scale):
+    words = []
+    for row in csv.DictReader(StringIO(tsv), delimiter="\t"):
+        if row["level"] != "5" or not row["text"].strip():
+            continue
+        x, y, w, h = (int(row[field]) for field in ("left", "top", "width", "height"))
+        words.append({
+            "text": row["text"].strip(),
+            "bbox": [round(x / scale), round(y / scale),
+                     min(width, round((x + w) / scale)), min(height, round((y + h) / scale))],
+            "confidence": round(float(row["conf"]), 1),
+        })
+    return words
+
+
+def chart_ocr(png, executable):
+    from PIL import Image
+
+    scale = 2
+    with Image.open(BytesIO(png)) as image, BytesIO() as enlarged:
+        width, height = image.size
+        image.resize((width * scale, height * scale), Image.Resampling.LANCZOS).save(enlarged, "PNG")
+        result = subprocess.run(
+            [executable, "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
+            input=enlarged.getvalue(), capture_output=True, timeout=120, check=True,
+        )
+    tsv = result.stdout.decode("utf-8")
+    words = ocr_words(tsv, width, height, scale)
+    if not words:
+        raise ValueError("Tesseract returned no text")
+    return {"width": width, "height": height, "scale": scale, "words": words, "raw_tsv": tsv}
+
+
+def ocr_transcript(ocr):
+    lines = [
+        f'OCR word boxes in original image pixels, top-left origin, image {ocr["width"]}x{ocr["height"]}.',
+        "Each line gives left,top,right,bottom and recognized text.",
+    ]
+    # Compact coordinate lines leave room for the full observation JSON.
+    lines.extend(",".join(map(str, w["bbox"])) + " " + json.dumps(w["text"], ensure_ascii=False)
+                 for w in ocr["words"])
+    return "\n".join(lines)
 
 
 def teacher(args):
@@ -192,11 +245,18 @@ def teacher(args):
     counts = parse_output(counts_path.read_text(encoding="utf-8-sig")) if counts_path else {}
     if not isinstance(counts, dict) or any(type(count) is not int or count < 1 for count in counts.values()):
         raise ValueError("Expected counts must be a JSON object mapping chart IDs to positive integers")
+    compare_ocr = getattr(args, "ocr_comparison", None)
+    base_prompt = SFT_PROMPT + ("\n" + OCR_INSTRUCTION if compare_ocr else "")
+    executable = getattr(args, "tesseract", "tesseract")
+    ocr_version = None
+    if compare_ocr == "tesseract":
+        ocr_version = subprocess.check_output([executable, "--version"], timeout=20).decode().splitlines()[0]
     args.output.mkdir(exist_ok=False)
     run = {
         "model": args.model, "endpoint": args.endpoint, "spec_version": SPEC_VERSION,
         "max_tokens": args.max_tokens, "temperature": 0, "image_encoding": "png-rgb",
-        "prompt": SFT_PROMPT, "manifest_sha256": image_sha(args.manifest), "expected_counts": counts,
+        "prompt": base_prompt, "manifest_sha256": image_sha(args.manifest), "expected_counts": counts,
+        "ocr_comparison": compare_ocr, "ocr_engine_version": ocr_version,
         "chart_ids": [row["chart_id"] for row in rows],
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -208,24 +268,30 @@ def teacher(args):
         if image_sha(path) != row["sha256"]:
             raise ValueError(f"{chart}: image digest changed")
         expected = counts.get(chart)
-        prompt = SFT_PROMPT
+        prompt = base_prompt
         if expected is not None:
             prompt += (f" An independent visual inventory found {expected} printed in-scope observations. "
                        "Cross-check coverage and mark incomplete if you cannot verify all of them.")
-        payload = {
-            "model": args.model, "temperature": 0, "max_tokens": args.max_tokens,
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": image_url(path)}},
-                {"type": "text", "text": prompt},
-            ]}],
-        }
-        request = Request(args.endpoint, json.dumps(payload).encode(), {"Content-Type": "application/json"})
         artifact = {"chart_id": chart, "image_sha256": row["sha256"], "status": "draft", "run": "run.json"}
         try:
+            png = image_png(path)
+            artifact.update(prompt=prompt, input_png_sha256=hashlib.sha256(png).hexdigest())
+            content = [
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+                }},
+                {"type": "text", "text": prompt},
+            ]
+            if compare_ocr == "tesseract":
+                artifact["ocr"] = chart_ocr(png, executable)
+                content[1]["text"] += "\n\n" + ocr_transcript(artifact["ocr"])
+            payload = {"model": args.model, "temperature": 0, "max_tokens": args.max_tokens,
+                       "messages": [{"role": "user", "content": content}]}
+            request = Request(args.endpoint, json.dumps(payload).encode(), {"Content-Type": "application/json"})
             with urlopen(request, timeout=args.timeout) as reply:
                 artifact["response"] = json.load(reply)
             artifact.update(assess_teacher_response(artifact["response"], expected))
-        except (HTTPError, URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError) as error:
             artifact.update(status="error", error=str(error), qc_pass=False)
         write_json(args.output / f"{chart}.json", artifact)
         summary[chart] = artifact["qc_pass"]
@@ -249,6 +315,8 @@ def main():
     draft.add_argument("--chart", action="append", metavar="CHART_ID")
     draft.add_argument("--limit", type=int)
     draft.add_argument("--expected-counts", type=Path, help="Optional independently inventoried printed counts")
+    draft.add_argument("--ocr-comparison", choices=("image", "tesseract"))
+    draft.add_argument("--tesseract", default="tesseract", help="Path to the Tesseract OCR executable")
     draft.add_argument("--max-tokens", type=int, default=8192)
     draft.add_argument("--timeout", type=int, default=300)
     approved.add_argument("--reviews", type=Path, required=True)
